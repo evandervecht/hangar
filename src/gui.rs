@@ -78,7 +78,16 @@ const COLUMNS: [(&str, &str); 14] = [
 /// Manual statuses; "" means derived from activity.
 const STATUSES: [&str; 4] = ["", "active", "paused", "archived"];
 
-struct App {
+/// Something Hangar asks a sibling app of the Patina suite to show.
+pub enum Link {
+    /// Disk usage of this folder (RustDU).
+    DiskUsage(PathBuf),
+    /// The processes running in or using this folder (Redline).
+    Processes(PathBuf),
+}
+
+/// The Hangar window: its own in `run`, or a section of a host's window (`embedded`).
+pub struct App {
     db: Connection,
     home: PathBuf,
     cfg: Config,
@@ -121,6 +130,13 @@ struct App {
     /// Creating the tray icon failed once; don't retry every frame.
     #[cfg(any(windows, target_os = "macos"))]
     tray_failed: bool,
+    /// Drawn inside a host's window: the host owns the window, its theme and the tray.
+    embedded: bool,
+    /// Requests for sibling apps, until the host takes them.
+    links: Vec<Link>,
+    /// Embedded only: why the data folder, config or database couldn't be opened. Nothing else is
+    /// shown or run then, so a config.toml that didn't parse is never overwritten with defaults.
+    failed: Option<String>,
 }
 
 enum Action {
@@ -134,6 +150,7 @@ enum Action {
     Merge(String),
 }
 
+/// Opens the Hangar window and returns when it closes. `tray_start` starts hidden in the tray.
 pub fn run(
     data_dir: PathBuf,
     home: PathBuf,
@@ -142,41 +159,9 @@ pub fn run(
     tray_start: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = scan::open(&data_dir.join("hangar.db"))?;
-    let mut app = App {
-        db,
-        home,
-        cfg,
-        cfg_path,
-        rows: Vec::new(),
-        scratch: HashMap::new(),
-        expanded: HashSet::new(),
-        filter: String::new(),
-        at_risk_only: false,
-        selected: None,
-        resumable: Vec::new(),
-        full_text: String::new(),
-        message: String::new(),
-        show_clean: false,
-        log_days: 90,
-        old_logs: None,
-        confirm_name: String::new(),
-        move_to: String::new(),
-        settings: None,
-        data_dir,
-        scan: None,
-        last_scan: Instant::now(),
-        update_check: None,
-        update: None,
-        tray_start,
-        hidden: tray_start,
-        quitting: false,
-        #[cfg(any(windows, target_os = "macos"))]
-        tray: None,
-        #[cfg(any(windows, target_os = "macos"))]
-        menu: std::sync::mpsc::channel(),
-        #[cfg(any(windows, target_os = "macos"))]
-        tray_failed: false,
-    };
+    let mut app = App::new(db, data_dir, home, cfg, cfg_path);
+    app.tray_start = tray_start;
+    app.hidden = tray_start;
     // Show the last scan's rows at once; the launch scan runs in the background.
     app.reload();
     app.start_scan();
@@ -198,13 +183,131 @@ pub fn run(
             tray::listen(&cc.egui_ctx, app.menu.0.clone());
             #[cfg(target_os = "macos")]
             tray::app_menu();
-            Ok(Box::new(app))
+            Ok(Box::new(Standalone(app)))
         }),
     )?;
     Ok(())
 }
 
+/// Hangar in its own window.
+struct Standalone(App);
+
+impl eframe::App for Standalone {
+    // Runs before every frame and, while the window is hidden, on each requested repaint.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.0.logic(ctx, true);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.0.ui(ui);
+    }
+}
+
 impl App {
+    fn new(
+        db: Connection,
+        data_dir: PathBuf,
+        home: PathBuf,
+        cfg: Config,
+        cfg_path: PathBuf,
+    ) -> Self {
+        App {
+            db,
+            home,
+            cfg,
+            cfg_path,
+            rows: Vec::new(),
+            scratch: HashMap::new(),
+            expanded: HashSet::new(),
+            filter: String::new(),
+            at_risk_only: false,
+            selected: None,
+            resumable: Vec::new(),
+            full_text: String::new(),
+            message: String::new(),
+            show_clean: false,
+            log_days: 90,
+            old_logs: None,
+            confirm_name: String::new(),
+            move_to: String::new(),
+            settings: None,
+            data_dir,
+            scan: None,
+            last_scan: Instant::now(),
+            update_check: None,
+            update: None,
+            tray_start: false,
+            hidden: false,
+            quitting: false,
+            #[cfg(any(windows, target_os = "macos"))]
+            tray: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            menu: std::sync::mpsc::channel(),
+            #[cfg(any(windows, target_os = "macos"))]
+            tray_failed: false,
+            embedded: false,
+            links: Vec::new(),
+            failed: None,
+        }
+    }
+
+    /// For use inside another window: no tray icon, no theme change on the shared context,
+    /// no handling of the window's close button, and the link actions are shown.
+    pub fn embedded(_ctx: &egui::Context) -> Self {
+        // The same steps as the standalone start (src/main.rs), minus the single-window lock.
+        let opened = (|| -> Result<_, Box<dyn std::error::Error>> {
+            let home = std::env::home_dir().ok_or("no home directory")?;
+            let dir = crate::data_dir(&home);
+            std::fs::create_dir_all(&dir)?;
+            crate::lock_down(&dir)?;
+            let cfg_path = dir.join("config.toml");
+            let cfg = crate::load_config(&cfg_path)?;
+            let db = scan::open(&dir.join("hangar.db"))?;
+            Ok(App::new(db, dir, home, cfg, cfg_path))
+        })();
+        let mut app = match opened {
+            Ok(mut app) => {
+                app.reload();
+                app.start_scan();
+                app
+            }
+            Err(e) => {
+                let db = Connection::open_in_memory().expect("SQLite opens an empty database");
+                let cfg = toml::from_str("").expect("every config key has a default");
+                let mut app = App::new(db, PathBuf::new(), PathBuf::new(), cfg, PathBuf::new());
+                app.failed = Some(e.to_string());
+                app
+            }
+        };
+        app.embedded = true;
+        app
+    }
+
+    /// Select the project this folder belongs to (the project whose path equals it or is
+    /// its nearest ancestor). If none is known, put the folder's name in the search box.
+    pub fn open_project(&mut self, folder: &Path) {
+        // Project paths are stored normalized; a host may hand over another spelling.
+        let folder = PathBuf::from(scan::normalize(&folder.to_string_lossy()));
+        let path = owner(self.rows.iter().map(|r| r.path.as_str()), &folder).map(String::from);
+        match self.rows.iter().find(|r| Some(&r.path) == path.as_ref()) {
+            Some(row) => {
+                // A search left by an earlier call would hide the row.
+                self.filter.clear();
+                self.select(row.clone());
+            }
+            None => {
+                self.filter = folder
+                    .file_name()
+                    .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    /// The requests for sibling apps raised since the last call.
+    pub fn take_links(&mut self) -> Vec<Link> {
+        std::mem::take(&mut self.links)
+    }
+
     // Rows are loaded on launch/rescan/save only; egui repaints often and the list query isn't free.
     fn reload(&mut self) {
         match scan::list(&self.db, &self.cfg.excludes) {
@@ -363,6 +466,23 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
+    /// Hide to the tray instead of closing, and stay hidden after a --tray start.
+    fn window_visibility(&mut self, ctx: &egui::Context) {
+        if self.hidden && !self.has_tray() {
+            self.hidden = false;
+        }
+        if self.hidden {
+            // --tray start, or still hidden after closing: keep the window out of sight.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.has_tray() && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+            self.message = "Hangar keeps running in the tray".into();
+        }
+    }
+
     fn open_settings(&mut self) {
         if self.settings.is_none() {
             self.settings = Some(self.cfg.clone());
@@ -384,6 +504,7 @@ impl App {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         let scanning = self.scanning();
+        let (embedded, background) = (self.embedded, self.background());
         let Some(draft) = self.settings.as_mut() else {
             return;
         };
@@ -391,6 +512,7 @@ impl App {
         let (checking, update) = (self.update_check.is_some(), &self.update);
         let mut open = true;
         egui::Window::new("Settings")
+            .id(egui::Id::unique("hangar settings"))
             .open(&mut open)
             .resizable(false)
             .min_width(600.0)
@@ -404,15 +526,21 @@ impl App {
                 ui.weak("Whole folder names (Temp) or full paths. \"Hide from Hangar\" adds to this list.");
                 edit_list(ui, &mut draft.excludes, false);
                 ui.separator();
-                ui.strong("Background");
-                ui.checkbox(&mut draft.background, "Keep running in the tray when the window is closed");
-                ui.checkbox(&mut draft.autostart, "Start Hangar in the tray when I log in");
-                ui.horizontal(|ui| {
-                    ui.label("Rescan in the background every");
-                    ui.add(egui::DragValue::new(&mut draft.scan_minutes).range(1..=1440));
-                    ui.label("minutes");
-                });
-                ui.separator();
+                // The tray and the login entry belong to the standalone app: in a host they'd
+                // register the host's exe. The timer only runs in background mode.
+                if !embedded {
+                    ui.strong("Background");
+                    ui.checkbox(&mut draft.background, "Keep running in the tray when the window is closed");
+                    ui.checkbox(&mut draft.autostart, "Start Hangar in the tray when I log in");
+                }
+                if !embedded || background {
+                    ui.horizontal(|ui| {
+                        ui.label("Rescan in the background every");
+                        ui.add(egui::DragValue::new(&mut draft.scan_minutes).range(1..=1440));
+                        ui.label("minutes");
+                    });
+                    ui.separator();
+                }
                 ui.strong("Terminal");
                 ui.weak("Opens Resume a session; the tool's command is added at the end, e.g. wt -d . cmd /k. Empty: cmd on Windows, Terminal on macOS.");
                 ui.horizontal(|ui| {
@@ -485,6 +613,7 @@ impl App {
         let mut open = self.show_clean;
         let missing = self.rows.iter().filter(|r| r.missing).count();
         egui::Window::new("Clean up")
+            .id(egui::Id::unique("hangar clean up"))
             .open(&mut open)
             .resizable(false)
             .enabled(!self.scanning())
@@ -650,6 +779,17 @@ impl App {
                         ui.ctx().copy_text(sel.path.clone());
                     }
                 });
+                if self.embedded && !sel.missing {
+                    ui.horizontal(|ui| {
+                        // `missing` dates from the last scan; the folder can be gone since.
+                        if ui.button("Disk usage in RustDU").clicked() && is_folder(&sel.path) {
+                            self.links.push(Link::DiskUsage(PathBuf::from(&sel.path)));
+                        }
+                        if ui.button("Processes in Redline").clicked() && is_folder(&sel.path) {
+                            self.links.push(Link::Processes(PathBuf::from(&sel.path)));
+                        }
+                    });
+                }
                 if !self.resumable.is_empty() {
                     ui.collapsing("Resume a session", |ui| {
                         for s in &self.resumable {
@@ -772,9 +912,13 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    // Runs before every frame and, while the window is hidden, on each requested repaint.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    /// Background work for every frame (scan results, timers). Keyboard shortcuts are only
+    /// handled when `active` (the section is the one on screen).
+    pub fn logic(&mut self, ctx: &egui::Context, active: bool) {
+        if self.failed.is_some() {
+            return;
+        }
         self.poll_scan();
         if self.update_check.as_ref().is_some_and(|h| h.is_finished()) {
             let h = self.update_check.take().expect("checked above");
@@ -782,7 +926,7 @@ impl eframe::App for App {
         }
         let background = self.background();
         #[cfg(any(windows, target_os = "macos"))]
-        {
+        if !self.embedded {
             if background && self.tray.is_none() && !self.tray_failed {
                 self.tray = tray::create(ctx, self.menu.0.clone());
                 self.tray_failed = self.tray.is_none();
@@ -805,15 +949,16 @@ impl eframe::App for App {
             }
         }
         // On macOS the app menu usually takes ⌘, before egui sees it.
-        if ctx.input_mut(|i| i.consume_shortcut(&SETTINGS_KEY)) {
+        if active && ctx.input_mut(|i| i.consume_shortcut(&SETTINGS_KEY)) {
             self.open_settings();
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&RESCAN_KEY)) {
+        if active && ctx.input_mut(|i| i.consume_shortcut(&RESCAN_KEY)) {
             self.start_scan();
         }
         // A second `hangar` start leaves this file and exits; bring this window forward instead.
+        // Embedded, the file is for a standalone Hangar to find.
         let request = self.data_dir.join("show-request");
-        if request.exists() {
+        if !self.embedded && request.exists() {
             let _ = std::fs::remove_file(&request);
             self.show(ctx);
         }
@@ -822,27 +967,29 @@ impl eframe::App for App {
             self.start_scan();
         }
         // Keep ticking even when idle: the show-request file and the scan timer are only seen on a frame.
-        if self.scanning() {
+        // Embedded, the host's window isn't woken every second for nothing: only while a thread
+        // is running or the scan timer is on.
+        if self.scanning() || (self.embedded && self.update_check.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(250));
-        } else {
+        } else if !self.embedded || background {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Draws the whole app into `ui`.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(e) = &self.failed {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Hangar failed to start: {e}"),
+                );
+            });
+            return;
+        }
         let ctx = ui.ctx().clone();
-        if self.hidden && !self.has_tray() {
-            self.hidden = false;
-        }
-        if self.hidden {
-            // --tray start, or still hidden after closing: keep the window out of sight.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-        if ctx.input(|i| i.viewport().close_requested()) && self.has_tray() && !self.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.hidden = true;
-            self.message = "Hangar keeps running in the tray".into();
+        if !self.embedded {
+            self.window_visibility(&ctx);
         }
         let scanning = self.scanning();
         egui::Panel::top("top").show(ui, |ui| {
@@ -862,11 +1009,17 @@ impl eframe::App for App {
                     if ui.button("Clean up…").clicked() {
                         self.show_clean = true;
                     }
-                    ui.separator();
-                    if ui.button("Quit Hangar").clicked() {
-                        self.quit(&ctx);
+                    if !self.embedded {
+                        ui.separator();
+                        if ui.button("Quit Hangar").clicked() {
+                            self.quit(&ctx);
+                        }
                     }
                 });
+                // The host owns the theme of a shared window.
+                if self.embedded {
+                    return;
+                }
                 ui.menu_button("View", |ui| {
                     ui.menu_button("Theme", |ui| {
                         for (key, label) in THEMES {
@@ -1275,6 +1428,32 @@ fn release_tag(out: &str) -> Option<String> {
 fn newer(latest: &str, current: &str) -> bool {
     let parts = |s: &str| -> Vec<u64> { s.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
     parts(latest) > parts(current)
+}
+
+/// The project `folder` belongs to: the one at that path, else its nearest ancestor.
+fn owner<'a>(projects: impl IntoIterator<Item = &'a str>, folder: &Path) -> Option<&'a str> {
+    // Whole path segments: /work/app doesn't own /work/app-old. The longest ancestor is the nearest.
+    projects
+        .into_iter()
+        .filter(|p| !p.is_empty() && folder.starts_with(p))
+        .max_by_key(|p| p.len())
+}
+
+#[test]
+fn owner_is_the_project_itself_or_its_nearest_ancestor() {
+    let projects = ["/work", "/work/app", "/work/app/vendor/lib", "/other", ""];
+    let owner = |folder: &str| owner(projects, Path::new(folder));
+    assert_eq!(owner("/work/app"), Some("/work/app"));
+    assert_eq!(owner("/work/app/"), Some("/work/app"));
+    assert_eq!(owner("/work/app/src/bin"), Some("/work/app"));
+    assert_eq!(
+        owner("/work/app/vendor/lib/src"),
+        Some("/work/app/vendor/lib")
+    );
+    assert_eq!(owner("/work/notes"), Some("/work"));
+    assert_eq!(owner("/work/app-old"), Some("/work"));
+    assert_eq!(owner("/elsewhere/app"), None);
+    assert_eq!(owner("/"), None);
 }
 
 // The path can come from a session log: a file or an unreachable share would be launched, not browsed.

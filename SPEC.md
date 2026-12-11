@@ -106,6 +106,13 @@ Only new/changed log files are re-imported. History is never purged.
   (the uncommitted count shows `?`), and none inside submodules; git log never checks signatures; Resume sets `NoDefaultCurrentDirectoryInExePath` so cmd can't run a `claude.bat` from the
   session folder; **Open folder** only opens folders; `install.sh` adds `~/.local/bin` at the end of PATH.
 
+## v0.8.5 additions
+- egui/eframe 0.38, tray-icon 0.28.
+- Hangar is a library plus a thin binary: `hangar::run` opens the window as before; `hangar::App::embedded` draws it
+  inside another eframe window, for the [Patina](https://github.com/7ucardie/Patina) suite. Embedded: no tray, theme,
+  Quit, close-to-tray or start-at-login settings, and the detail pane offers **Disk usage in RustDU** and
+  **Processes in Redline** (`hangar::Link`) for folders that exist.
+
 ## Deferred
 Next: v1.0.0, starting with a public beta.
 Cursor sessions once its format is verified.

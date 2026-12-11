@@ -12,8 +12,11 @@ Source layout, for orientation:
 
 | File | What it does |
 |---|---|
-| `src/main.rs` | CLI entry point, data folder, `config.toml` |
+| `src/main.rs` | the `hangar` binary: CLI modes, single-window lock, starts the window |
+| `src/lib.rs` | the `hangar` library: data folder, `config.toml`, start at login, and the public API (`run`, `App`, `Link`) |
 | `src/scan.rs` | log parsing, root scan, SQLite schema and queries, cleaners, unit tests |
-| `src/gui.rs` | the egui window and themes |
+| `src/gui.rs` | the egui window and themes, standalone (`run`) or inside a host's window (`App::embedded`) |
 | `build.rs` | embeds the Windows icon |
 | `packaging/macos-app.sh` | builds `Hangar.app` |
+
+Hangar is also a library: the [Patina](https://github.com/7ucardie/Patina) suite shows it as a section of its own window, next to RustDU and Redline. There the host owns the window, the theme and the tray, and the detail panel gains **Disk usage in RustDU** and **Processes in Redline**.

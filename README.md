@@ -105,6 +105,8 @@ cd hangar
 ./install.sh    # macOS / Linux: ~/.local/bin (added to PATH), plus ~/Applications/Hangar.app on macOS
 ```
 
+Hangar is also a Rust library (`src/lib.rs`): the [Patina](https://github.com/7ucardie/Patina) suite shows it as a section of its own window, next to RustDU and Redline.
+
 ## Use
 
 ```
