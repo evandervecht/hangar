@@ -74,6 +74,14 @@ pub fn show(ui: &mut egui::Ui, menus: &[Menu]) -> Option<String> {
     clicked
 }
 
+/// Draws these items into an open menu, such as a row's right-click menu; returns the id of the
+/// item clicked this frame.
+pub fn items(ui: &mut egui::Ui, items: &[MenuItem]) -> Option<String> {
+    let mut clicked = None;
+    show_items(ui, items, &mut clicked);
+    clicked
+}
+
 fn show_items(ui: &mut egui::Ui, items: &[MenuItem], clicked: &mut Option<String>) {
     for item in items {
         match item {

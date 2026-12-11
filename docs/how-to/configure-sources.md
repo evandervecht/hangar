@@ -22,7 +22,7 @@ Projects that were found through a removed folder stay in the list, because Hang
 
 ## Hide a single project
 
-Select it, open **Clean** in the detail panel and click **Hide from Hangar**. Its path is added to **Hidden paths** in Settings. To bring it back, click **Remove** next to that path in Settings and **Save and rescan**.
+Select it, open **Clean** in the detail panel and click **Hide from Hangar**, or right-click its row and choose **Hide from Hangar**. Its path is added to **Hidden paths** in Settings. To bring it back, click **Remove** next to that path in Settings and **Save and rescan**.
 
 ## Hide a whole kind of folder
 

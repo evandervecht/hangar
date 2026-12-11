@@ -4,7 +4,7 @@ When you move or rename a project folder, Hangar sees two things: the old path i
 
 1. Click **Rescan** so Hangar sees the new location.
 2. Select the old project, marked *(missing)*.
-3. In the detail panel, under **Folder is gone**, click **Merge into …** next to the new location.
+3. In the detail panel, under **Folder is gone**, click **Merge into …** next to the new location. The same **Merge into …** entries are in the **Project** menu and on right-click of the row.
 
 Hangar suggests projects with the same git origin. Projects without git are suggested when they have the same folder name.
 

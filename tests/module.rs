@@ -120,10 +120,10 @@ fn answers_hello_and_draws_a_first_frame() {
     assert!(!output.meshes.is_empty());
     // The font atlas comes with the first frame.
     assert!(!output.textures.set.is_empty());
-    // Embedded: only the Hangar menu; the host owns the theme and the window.
+    // Embedded: the Hangar and Project menus, no View; the host owns the theme and the window.
     let menus = output.menus.take().expect("menus with the first frame");
     let titles: Vec<&str> = menus.iter().map(|m| m.title.as_str()).collect();
-    assert_eq!(titles, ["Hangar"]);
+    assert_eq!(titles, ["Hangar", "Project"]);
 
     // A second frame with nothing new: no menus again.
     send(&mut child, &frame(0.1));

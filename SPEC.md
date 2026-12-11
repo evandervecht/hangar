@@ -117,6 +117,10 @@ Only new/changed log files are re-imported. History is never purged.
 - Patina module: `hangar --patina-module` runs `App::embedded` in its own process and draws into the Patina window
   over stdin/stdout (src/module.rs, the suite's protocol, copied verbatim from Patina). A folder jump selects its
   project, a search fills the filter; Inspect links, menus and background scans work as embedded. Standalone unchanged.
+- **Project** menu and a right-click menu on every row, built from one list (`project_entries`): Open folder, Open
+  origin, Copy path, Inspect in RustDU / Redline (embedded), Resume a session, Merge into …, Hide from Hangar, Forget,
+  and Move folder to Recycle Bin / Trash…, Delete permanently…, Move folder…, which open **Clean** to type the name.
+  Right-click selects the row; a click on any cell's text selects it, standalone and embedded.
 
 ## Deferred
 Next: v1.0.0, starting with a public beta.
