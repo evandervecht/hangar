@@ -1,4 +1,5 @@
 use crate::Config;
+use crate::menu::{self, Menu, MenuItem};
 use crate::scan::{self, Row, Scratchpad};
 use eframe::egui;
 use rusqlite::Connection;
@@ -181,25 +182,44 @@ pub fn run(
             apply_theme(&cc.egui_ctx, &app.cfg.theme);
             #[cfg(any(windows, target_os = "macos"))]
             tray::listen(&cc.egui_ctx, app.menu.0.clone());
-            #[cfg(target_os = "macos")]
-            tray::app_menu();
-            Ok(Box::new(Standalone(app)))
+            Ok(Box::new(Standalone {
+                app,
+                #[cfg(target_os = "macos")]
+                menu_bar: menu::Native::new(),
+            }))
         }),
     )?;
     Ok(())
 }
 
 /// Hangar in its own window.
-struct Standalone(App);
+struct Standalone {
+    app: App,
+    /// On a Mac the menus live in the menu bar, not in the window.
+    #[cfg(target_os = "macos")]
+    menu_bar: menu::Native,
+}
 
 impl eframe::App for Standalone {
     // Runs before every frame and, while the window is hidden, on each requested repaint.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.0.logic(ctx, true);
+        self.app.logic(ctx, true);
+        #[cfg(target_os = "macos")]
+        {
+            self.menu_bar.set("Hangar", &self.app.menus());
+            for id in self.menu_bar.clicked() {
+                // The menu bar stays reachable while the window is hidden in the tray; what an
+                // item opens must be seen.
+                if self.app.hidden && id != "hangar.quit" {
+                    self.app.show(ctx);
+                }
+                self.app.menu_action(ctx, &id);
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.0.ui(ui);
+        self.app.ui(ui);
     }
 }
 
@@ -300,6 +320,97 @@ impl App {
                     .file_name()
                     .map_or(String::new(), |n| n.to_string_lossy().into_owned());
             }
+        }
+    }
+
+    /// The menus for the state the app is in now. Cheap: called every frame.
+    pub fn menus(&self) -> Vec<Menu> {
+        if self.failed.is_some() {
+            return Vec::new();
+        }
+        let action = |id: &str, label: &str| MenuItem::Action {
+            id: id.into(),
+            label: label.into(),
+            enabled: true,
+            checked: None,
+            shortcut: None,
+        };
+        let mut hangar = vec![MenuItem::Action {
+            id: "hangar.settings".into(),
+            label: "Settings…".into(),
+            enabled: true,
+            checked: None,
+            shortcut: Some(SETTINGS_KEY),
+        }];
+        // Embedded, the host owns updates (this one looks at Hangar's own releases), the theme
+        // and the window.
+        if !self.embedded {
+            hangar.push(action("hangar.check_updates", "Check for updates"));
+        }
+        hangar.push(action("hangar.clean_up", "Clean up…"));
+        if self.embedded {
+            return vec![Menu {
+                title: "Hangar".into(),
+                items: hangar,
+            }];
+        }
+        hangar.push(MenuItem::Separator);
+        hangar.push(MenuItem::Action {
+            id: "hangar.quit".into(),
+            label: "Quit Hangar".into(),
+            enabled: true,
+            checked: None,
+            // ⌘Q is the Mac's; elsewhere Hangar has no quit key.
+            shortcut: cfg!(target_os = "macos").then_some(menu::QUIT_KEY),
+        });
+        let themes = THEMES
+            .iter()
+            .map(|(key, label)| MenuItem::Action {
+                id: format!("view.theme.{}", theme_slug(key)),
+                label: (*label).into(),
+                enabled: true,
+                checked: Some(self.cfg.theme == *key),
+                shortcut: None,
+            })
+            .collect();
+        vec![
+            Menu {
+                title: "Hangar".into(),
+                items: hangar,
+            },
+            Menu {
+                title: "View".into(),
+                items: vec![MenuItem::Submenu(Menu {
+                    title: "Theme".into(),
+                    items: themes,
+                })],
+            },
+        ]
+    }
+
+    /// Does what the item with this id does. Unknown ids are ignored.
+    pub fn menu_action(&mut self, ctx: &egui::Context, id: &str) {
+        if self.failed.is_some() {
+            return;
+        }
+        match menu_cmd(id) {
+            Some(MenuCmd::Settings) => self.open_settings(),
+            Some(MenuCmd::CheckUpdates) => {
+                self.open_settings();
+                self.check_updates();
+            }
+            Some(MenuCmd::CleanUp) => self.show_clean = true,
+            // Not on a host's window or its shared context, whatever id it sends.
+            Some(MenuCmd::Quit | MenuCmd::Theme(_)) if self.embedded => {}
+            Some(MenuCmd::Quit) => self.quit(ctx),
+            Some(MenuCmd::Theme(key)) => {
+                self.cfg.theme = key.to_string();
+                apply_theme(ctx, key);
+                if let Err(e) = crate::save_config(&self.cfg_path, &self.cfg) {
+                    self.message = format!("theme not saved: {e}");
+                }
+            }
+            None => {}
         }
     }
 
@@ -559,6 +670,10 @@ impl App {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.weak(format!("Hangar {VERSION}"));
+                    // Hangar's own releases say nothing about the host's.
+                    if embedded {
+                        return;
+                    }
                     if checking {
                         ui.spinner();
                     } else if ui.button("Check for updates").clicked() {
@@ -780,15 +895,7 @@ impl App {
                     }
                 });
                 if self.embedded && !sel.missing {
-                    ui.horizontal(|ui| {
-                        // `missing` dates from the last scan; the folder can be gone since.
-                        if ui.button("Disk usage in RustDU").clicked() && is_folder(&sel.path) {
-                            self.links.push(Link::DiskUsage(PathBuf::from(&sel.path)));
-                        }
-                        if ui.button("Processes in Redline").clicked() && is_folder(&sel.path) {
-                            self.links.push(Link::Processes(PathBuf::from(&sel.path)));
-                        }
-                    });
+                    ui.horizontal(|ui| inspect_links(ui, &sel.path, &mut self.links));
                 }
                 if !self.resumable.is_empty() {
                     ui.collapsing("Resume a session", |ui| {
@@ -940,15 +1047,11 @@ impl App {
                     tray::Cmd::Show => self.show(ctx),
                     tray::Cmd::Rescan => self.start_scan(),
                     tray::Cmd::Quit => self.quit(ctx),
-                    #[cfg(target_os = "macos")]
-                    tray::Cmd::Settings => {
-                        self.show(ctx);
-                        self.open_settings();
-                    }
                 }
             }
         }
-        // On macOS the app menu usually takes ⌘, before egui sees it.
+        // On macOS the menu bar usually takes ⌘, before egui sees it; when both see it, opening
+        // Settings twice is opening it once.
         if active && ctx.input_mut(|i| i.consume_shortcut(&SETTINGS_KEY)) {
             self.open_settings();
         }
@@ -993,49 +1096,13 @@ impl App {
         }
         let scanning = self.scanning();
         egui::Panel::top("top").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("Hangar", |ui| {
-                    let key = ui.ctx().format_shortcut(&SETTINGS_KEY);
-                    if ui
-                        .add(egui::Button::new("Settings…").shortcut_text(key))
-                        .clicked()
-                    {
-                        self.open_settings();
-                    }
-                    if ui.button("Check for updates").clicked() {
-                        self.open_settings();
-                        self.check_updates();
-                    }
-                    if ui.button("Clean up…").clicked() {
-                        self.show_clean = true;
-                    }
-                    if !self.embedded {
-                        ui.separator();
-                        if ui.button("Quit Hangar").clicked() {
-                            self.quit(&ctx);
-                        }
-                    }
-                });
-                // The host owns the theme of a shared window.
-                if self.embedded {
-                    return;
-                }
-                ui.menu_button("View", |ui| {
-                    ui.menu_button("Theme", |ui| {
-                        for (key, label) in THEMES {
-                            if ui
-                                .radio_value(&mut self.cfg.theme, key.to_string(), label)
-                                .changed()
-                            {
-                                apply_theme(ui.ctx(), key);
-                                if let Err(e) = crate::save_config(&self.cfg_path, &self.cfg) {
-                                    self.message = format!("theme not saved: {e}");
-                                }
-                            }
-                        }
-                    });
-                });
-            });
+            // On a Mac the menus are in the menu bar; embedded, the host shows them.
+            if !self.embedded
+                && !cfg!(target_os = "macos")
+                && let Some(id) = menu::show(ui, &self.menus())
+            {
+                self.menu_action(&ctx, &id);
+            }
             ui.horizontal(|ui| {
                 ui.label("Filter");
                 ui.text_edit_singleline(&mut self.filter);
@@ -1123,12 +1190,18 @@ impl App {
                                     }
                                     None => ui.add_space(ui.spacing().interact_size.y + 2.0),
                                 }
-                                if ui
-                                    .selectable_label(is_sel, name)
-                                    .on_hover_text(&r.path)
-                                    .clicked()
-                                {
+                                let row = ui.selectable_label(is_sel, name).on_hover_text(&r.path);
+                                let links = self.embedded && !r.missing;
+                                if row.clicked() || (links && row.secondary_clicked()) {
                                     clicked = Some(r.clone());
+                                }
+                                if links {
+                                    // The right-click selects the row, the detail panel appears
+                                    // and the row's own id shifts; a menu keyed by it would never
+                                    // open.
+                                    egui::Popup::context_menu(&row)
+                                        .id(egui::Id::unique(("hangar row menu", &r.path)))
+                                        .show(|ui| inspect_links(ui, &r.path, &mut self.links));
                                 }
                             });
                             ui.label(
@@ -1240,21 +1313,23 @@ mod tray {
         Show,
         Rescan,
         Quit,
-        #[cfg(target_os = "macos")]
-        Settings,
     }
 
-    /// One handler for every native menu: muda keeps only the last one set. Handlers run outside
-    /// egui; they queue a command and wake the (possibly hidden) window.
+    /// One handler for every native menu (tray and, on a Mac, the menu bar): muda keeps only the
+    /// last one set. Handlers run outside egui; they queue a command and wake the (possibly
+    /// hidden) window.
     pub fn listen(ctx: &egui::Context, tx: Sender<Cmd>) {
         let ctx = ctx.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+            #[cfg(target_os = "macos")]
+            if crate::menu::route(e.id.as_ref()) {
+                ctx.request_repaint();
+                return;
+            }
             let cmd = match e.id.as_ref() {
                 "open" => Cmd::Show,
                 "rescan" => Cmd::Rescan,
                 "quit" => Cmd::Quit,
-                #[cfg(target_os = "macos")]
-                "settings" => Cmd::Settings,
                 _ => return,
             };
             let _ = tx.send(cmd);
@@ -1294,48 +1369,6 @@ mod tray {
             }
         }));
         Some(tray)
-    }
-
-    /// Replaces winit's default app menu, adding Settings… ⌘, where Mac users look for it.
-    #[cfg(target_os = "macos")]
-    pub fn app_menu() {
-        use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
-        use tray_icon::menu::{AboutMetadata, Submenu};
-        let key = |code| Some(Accelerator::new(Modifiers::META, code));
-        let about = AboutMetadata {
-            version: Some(super::VERSION.into()),
-            ..Default::default()
-        };
-        let app = Submenu::new("Hangar", true);
-        let window = Submenu::new("Window", true);
-        let menu = Menu::new();
-        let built = app
-            .append_items(&[
-                &PredefinedMenuItem::about(Some("About Hangar"), Some(about)),
-                &PredefinedMenuItem::separator(),
-                &MenuItem::with_id("settings", "Settings…", true, key(Code::Comma)),
-                &PredefinedMenuItem::separator(),
-                &PredefinedMenuItem::services(None),
-                &PredefinedMenuItem::separator(),
-                &PredefinedMenuItem::hide(None),
-                &PredefinedMenuItem::hide_others(None),
-                &PredefinedMenuItem::show_all(None),
-                &PredefinedMenuItem::separator(),
-                // Our own Quit, so background mode really quits instead of hiding.
-                &MenuItem::with_id("quit", "Quit Hangar", true, key(Code::KeyQ)),
-            ])
-            .and_then(|()| {
-                window.append_items(&[
-                    &PredefinedMenuItem::minimize(None),
-                    &PredefinedMenuItem::fullscreen(None),
-                ])
-            })
-            .and_then(|()| menu.append_items(&[&app, &window]));
-        if built.is_ok() {
-            menu.init_for_nsapp();
-            // NSApp keeps the menu for the life of the app; muda must not tear down its items.
-            std::mem::forget(menu);
-        }
     }
 }
 
@@ -1428,6 +1461,150 @@ fn release_tag(out: &str) -> Option<String> {
 fn newer(latest: &str, current: &str) -> bool {
     let parts = |s: &str| -> Vec<u64> { s.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
     parts(latest) > parts(current)
+}
+
+/// The jumps to the sibling apps of the Patina suite: a row of buttons in the detail panel, the
+/// items of a project row's context menu.
+fn inspect_links(ui: &mut egui::Ui, path: &str, links: &mut Vec<Link>) {
+    // `missing` dates from the last scan; the folder can be gone since.
+    if ui
+        .button("Inspect in RustDU")
+        .on_hover_text("Disk usage of the project folder")
+        .clicked()
+        && is_folder(path)
+    {
+        links.push(Link::DiskUsage(PathBuf::from(path)));
+    }
+    if ui
+        .button("Inspect in Redline")
+        .on_hover_text(
+            "The processes running from, working in or holding a file open in the project folder",
+        )
+        .clicked()
+        && is_folder(path)
+    {
+        links.push(Link::Processes(PathBuf::from(path)));
+    }
+}
+
+/// What a menu id does; the one list of ids `menus` may use.
+#[derive(Debug, PartialEq)]
+enum MenuCmd {
+    Settings,
+    CheckUpdates,
+    CleanUp,
+    Quit,
+    /// A key of `THEMES`.
+    Theme(&'static str),
+}
+
+fn menu_cmd(id: &str) -> Option<MenuCmd> {
+    match id {
+        "hangar.settings" => Some(MenuCmd::Settings),
+        "hangar.check_updates" => Some(MenuCmd::CheckUpdates),
+        "hangar.clean_up" => Some(MenuCmd::CleanUp),
+        "hangar.quit" => Some(MenuCmd::Quit),
+        _ => {
+            let slug = id.strip_prefix("view.theme.")?;
+            let (key, _) = THEMES.iter().find(|(key, _)| theme_slug(key) == slug)?;
+            Some(MenuCmd::Theme(key))
+        }
+    }
+}
+
+/// The System theme's config value is empty; an id needs a word.
+fn theme_slug(key: &str) -> &str {
+    if key.is_empty() { "system" } else { key }
+}
+
+#[cfg(test)]
+fn test_app(embedded: bool) -> App {
+    let db = Connection::open_in_memory().unwrap();
+    let cfg = toml::from_str("theme = \"dark\"").unwrap();
+    let mut app = App::new(db, PathBuf::new(), PathBuf::new(), cfg, PathBuf::new());
+    app.embedded = embedded;
+    app
+}
+
+#[cfg(test)]
+fn action_ids(menus: &[Menu]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for item in menus.iter().flat_map(|m| &m.items) {
+        match item {
+            MenuItem::Action { id, .. } => ids.push(id.clone()),
+            MenuItem::Submenu(m) => ids.extend(action_ids(std::slice::from_ref(m))),
+            MenuItem::Separator => {}
+        }
+    }
+    ids
+}
+
+#[test]
+fn every_menu_id_is_unique_and_handled() {
+    for embedded in [false, true] {
+        let ids = action_ids(&test_app(embedded).menus());
+        let unique: HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
+        for id in &ids {
+            assert!(menu_cmd(id).is_some(), "{id} does nothing");
+        }
+    }
+    assert_eq!(
+        action_ids(&test_app(false).menus()),
+        [
+            "hangar.settings",
+            "hangar.check_updates",
+            "hangar.clean_up",
+            "hangar.quit",
+            "view.theme.system",
+            "view.theme.dark",
+            "view.theme.light",
+            "view.theme.hangar"
+        ]
+    );
+    assert_eq!(
+        menu_cmd("view.theme.hangar"),
+        Some(MenuCmd::Theme("hangar"))
+    );
+    assert_eq!(menu_cmd("view.theme."), None);
+    assert_eq!(menu_cmd("file.open"), None);
+}
+
+#[test]
+fn menus_tick_the_theme_in_use() {
+    let menus = test_app(false).menus();
+    let MenuItem::Submenu(theme) = &menus[1].items[0] else {
+        panic!("View starts with Theme");
+    };
+    let ticked: Vec<&str> = theme
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MenuItem::Action {
+                label,
+                checked: Some(true),
+                ..
+            } => Some(label.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ticked, ["Dark"]);
+}
+
+#[test]
+fn embedded_menus_leave_the_window_to_the_host() {
+    let mut app = test_app(true);
+    let menus = app.menus();
+    assert_eq!(menus.len(), 1, "no View menu: the host owns the theme");
+    assert_eq!(action_ids(&menus), ["hangar.settings", "hangar.clean_up"]);
+    // A host that sends them anyway changes nothing.
+    let ctx = egui::Context::default();
+    app.menu_action(&ctx, "view.theme.light");
+    app.menu_action(&ctx, "hangar.quit");
+    assert_eq!(app.cfg.theme, "dark");
+    assert!(!app.quitting);
+    app.menu_action(&ctx, "hangar.clean_up");
+    assert!(app.show_clean);
 }
 
 /// The project `folder` belongs to: the one at that path, else its nearest ancestor.

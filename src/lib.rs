@@ -1,9 +1,11 @@
 //! Hangar as a library: the standalone binary (src/main.rs) and the Patina suite
 //! (<https://github.com/7ucardie/Patina>), which shows Hangar as a section of its own window.
 mod gui;
+pub mod menu;
 pub mod scan;
 
 pub use gui::{App, Link, hours, run};
+pub use menu::{Menu, MenuItem};
 
 use serde::{Deserialize, Serialize};
 use std::env;

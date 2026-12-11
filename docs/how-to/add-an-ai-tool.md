@@ -17,6 +17,7 @@ Source layout, for orientation:
 | `src/scan.rs` | log parsing, root scan, SQLite schema and queries, cleaners, unit tests |
 | `src/gui.rs` | the egui window and themes, standalone (`run`) or inside a host's window (`App::embedded`) |
 | `build.rs` | embeds the Windows icon |
+| `src/menu.rs` | the menus as data, drawn in the window (Windows, Linux) or the Mac menu bar |
 | `packaging/macos-app.sh` | builds `Hangar.app` |
 
-Hangar is also a library: the [Patina](https://github.com/7ucardie/Patina) suite shows it as a section of its own window, next to RustDU and Redline. There the host owns the window, the theme and the tray, and the detail panel gains **Disk usage in RustDU** and **Processes in Redline**.
+Hangar is also a library: the [Patina](https://github.com/7ucardie/Patina) suite shows it as a section of its own window, next to RustDU and Redline. There the host owns the window, the theme and the tray, and the host shows the menus (`App::menus`), and a project gains **Inspect in RustDU** and **Inspect in Redline** in the detail panel and on right-click of its row.
