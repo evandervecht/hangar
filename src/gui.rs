@@ -1,4 +1,5 @@
 use crate::Config;
+use crate::menu::{self, Menu, MenuItem};
 use crate::scan::{self, Row, Scratchpad};
 use eframe::egui;
 use rusqlite::Connection;
@@ -78,7 +79,16 @@ const COLUMNS: [(&str, &str); 14] = [
 /// Manual statuses; "" means derived from activity.
 const STATUSES: [&str; 4] = ["", "active", "paused", "archived"];
 
-struct App {
+/// Something Hangar asks a sibling app of the Patina suite to show.
+pub enum Link {
+    /// Disk usage of this folder (RustDU).
+    DiskUsage(PathBuf),
+    /// The processes running in or using this folder (Redline).
+    Processes(PathBuf),
+}
+
+/// The Hangar window: its own in `run`, or a section of a host's window (`embedded`).
+pub struct App {
     db: Connection,
     home: PathBuf,
     cfg: Config,
@@ -98,6 +108,10 @@ struct App {
     log_days: u64,
     old_logs: Option<(Vec<PathBuf>, u64)>,
     confirm_name: String,
+    /// Hide or Forget waiting for the user's yes, with the project it was asked for.
+    confirm: Option<(Action, Row)>,
+    /// Open the Clean section of the detail panel on the next frame, its name field focused.
+    open_clean: bool,
     /// Folder typed under Clean → Move into; kept between projects so several can go to one place.
     move_to: String,
     /// Copy of the config being edited in Settings; None when the window is closed.
@@ -121,6 +135,13 @@ struct App {
     /// Creating the tray icon failed once; don't retry every frame.
     #[cfg(any(windows, target_os = "macos"))]
     tray_failed: bool,
+    /// Drawn inside a host's window: the host owns the window, its theme and the tray.
+    embedded: bool,
+    /// Requests for sibling apps, until the host takes them.
+    links: Vec<Link>,
+    /// Embedded only: why the data folder, config or database couldn't be opened. Nothing else is
+    /// shown or run then, so a config.toml that didn't parse is never overwritten with defaults.
+    failed: Option<String>,
 }
 
 enum Action {
@@ -134,6 +155,7 @@ enum Action {
     Merge(String),
 }
 
+/// Opens the Hangar window and returns when it closes. `tray_start` starts hidden in the tray.
 pub fn run(
     data_dir: PathBuf,
     home: PathBuf,
@@ -142,41 +164,9 @@ pub fn run(
     tray_start: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = scan::open(&data_dir.join("hangar.db"))?;
-    let mut app = App {
-        db,
-        home,
-        cfg,
-        cfg_path,
-        rows: Vec::new(),
-        scratch: HashMap::new(),
-        expanded: HashSet::new(),
-        filter: String::new(),
-        at_risk_only: false,
-        selected: None,
-        resumable: Vec::new(),
-        full_text: String::new(),
-        message: String::new(),
-        show_clean: false,
-        log_days: 90,
-        old_logs: None,
-        confirm_name: String::new(),
-        move_to: String::new(),
-        settings: None,
-        data_dir,
-        scan: None,
-        last_scan: Instant::now(),
-        update_check: None,
-        update: None,
-        tray_start,
-        hidden: tray_start,
-        quitting: false,
-        #[cfg(any(windows, target_os = "macos"))]
-        tray: None,
-        #[cfg(any(windows, target_os = "macos"))]
-        menu: std::sync::mpsc::channel(),
-        #[cfg(any(windows, target_os = "macos"))]
-        tray_failed: false,
-    };
+    let mut app = App::new(db, data_dir, home, cfg, cfg_path);
+    app.tray_start = tray_start;
+    app.hidden = tray_start;
     // Show the last scan's rows at once; the launch scan runs in the background.
     app.reload();
     app.start_scan();
@@ -196,15 +186,385 @@ pub fn run(
             apply_theme(&cc.egui_ctx, &app.cfg.theme);
             #[cfg(any(windows, target_os = "macos"))]
             tray::listen(&cc.egui_ctx, app.menu.0.clone());
-            #[cfg(target_os = "macos")]
-            tray::app_menu();
-            Ok(Box::new(app))
+            Ok(Box::new(Standalone {
+                app,
+                #[cfg(target_os = "macos")]
+                menu_bar: menu::Native::new(),
+            }))
         }),
     )?;
     Ok(())
 }
 
+/// Hangar in its own window.
+struct Standalone {
+    app: App,
+    /// On a Mac the menus live in the menu bar, not in the window.
+    #[cfg(target_os = "macos")]
+    menu_bar: menu::Native,
+}
+
+impl eframe::App for Standalone {
+    // Runs before every frame and, while the window is hidden, on each requested repaint.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.app.logic(ctx, true);
+        #[cfg(target_os = "macos")]
+        {
+            self.menu_bar.set("Hangar", &self.app.menus());
+            for id in self.menu_bar.clicked() {
+                // The menu bar stays reachable while the window is hidden in the tray; what an
+                // item opens must be seen.
+                if self.app.hidden && id != "hangar.quit" {
+                    self.app.show(ctx);
+                }
+                self.app.menu_action(ctx, &id);
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.app.ui(ui);
+    }
+}
+
 impl App {
+    fn new(
+        db: Connection,
+        data_dir: PathBuf,
+        home: PathBuf,
+        cfg: Config,
+        cfg_path: PathBuf,
+    ) -> Self {
+        App {
+            db,
+            home,
+            cfg,
+            cfg_path,
+            rows: Vec::new(),
+            scratch: HashMap::new(),
+            expanded: HashSet::new(),
+            filter: String::new(),
+            at_risk_only: false,
+            selected: None,
+            resumable: Vec::new(),
+            full_text: String::new(),
+            message: String::new(),
+            show_clean: false,
+            log_days: 90,
+            old_logs: None,
+            confirm_name: String::new(),
+            confirm: None,
+            open_clean: false,
+            move_to: String::new(),
+            settings: None,
+            data_dir,
+            scan: None,
+            last_scan: Instant::now(),
+            update_check: None,
+            update: None,
+            tray_start: false,
+            hidden: false,
+            quitting: false,
+            #[cfg(any(windows, target_os = "macos"))]
+            tray: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            menu: std::sync::mpsc::channel(),
+            #[cfg(any(windows, target_os = "macos"))]
+            tray_failed: false,
+            embedded: false,
+            links: Vec::new(),
+            failed: None,
+        }
+    }
+
+    /// For use inside another window: no tray icon, no theme change on the shared context,
+    /// no handling of the window's close button, and the link actions are shown.
+    pub fn embedded(_ctx: &egui::Context) -> Self {
+        // The same steps as the standalone start (src/main.rs), minus the single-window lock.
+        let opened = (|| -> Result<_, Box<dyn std::error::Error>> {
+            let home = std::env::home_dir().ok_or("no home directory")?;
+            let dir = crate::data_dir(&home);
+            std::fs::create_dir_all(&dir)?;
+            crate::lock_down(&dir)?;
+            let cfg_path = dir.join("config.toml");
+            let cfg = crate::load_config(&cfg_path)?;
+            let db = scan::open(&dir.join("hangar.db"))?;
+            Ok(App::new(db, dir, home, cfg, cfg_path))
+        })();
+        let mut app = match opened {
+            Ok(mut app) => {
+                app.reload();
+                app.start_scan();
+                app
+            }
+            Err(e) => {
+                let db = Connection::open_in_memory().expect("SQLite opens an empty database");
+                let cfg = toml::from_str("").expect("every config key has a default");
+                let mut app = App::new(db, PathBuf::new(), PathBuf::new(), cfg, PathBuf::new());
+                app.failed = Some(e.to_string());
+                app
+            }
+        };
+        app.embedded = true;
+        app
+    }
+
+    /// Select the project this folder belongs to (the project whose path equals it or is
+    /// its nearest ancestor). If none is known, put the folder's name in the search box.
+    pub fn open_project(&mut self, folder: &Path) {
+        // Project paths are stored normalized; a host may hand over another spelling.
+        let folder = PathBuf::from(scan::normalize(&folder.to_string_lossy()));
+        let path = owner(self.rows.iter().map(|r| r.path.as_str()), &folder).map(String::from);
+        match self.rows.iter().find(|r| Some(&r.path) == path.as_ref()) {
+            Some(row) => {
+                // A search left by an earlier call would hide the row.
+                self.filter.clear();
+                self.select(row.clone());
+            }
+            None => {
+                self.filter = folder
+                    .file_name()
+                    .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    /// The menus for the state the app is in now. Cheap: called every frame.
+    pub fn menus(&self) -> Vec<Menu> {
+        if self.failed.is_some() {
+            return Vec::new();
+        }
+        let action = |id: &str, label: &str| MenuItem::Action {
+            id: id.into(),
+            label: label.into(),
+            enabled: true,
+            checked: None,
+            shortcut: None,
+        };
+        let mut hangar = vec![MenuItem::Action {
+            id: "hangar.settings".into(),
+            label: "Settings…".into(),
+            enabled: true,
+            checked: None,
+            shortcut: Some(SETTINGS_KEY),
+        }];
+        // Embedded, the host owns updates (this one looks at Hangar's own releases), the theme
+        // and the window.
+        if !self.embedded {
+            hangar.push(action("hangar.check_updates", "Check for updates"));
+        }
+        hangar.push(action("hangar.clean_up", "Clean up…"));
+        let project = Menu {
+            title: "Project".into(),
+            items: self.project_entries(self.selected.as_ref()),
+        };
+        if self.embedded {
+            return vec![
+                Menu {
+                    title: "Hangar".into(),
+                    items: hangar,
+                },
+                project,
+            ];
+        }
+        hangar.push(MenuItem::Separator);
+        hangar.push(MenuItem::Action {
+            id: "hangar.quit".into(),
+            label: "Quit Hangar".into(),
+            enabled: true,
+            checked: None,
+            // ⌘Q is the Mac's; elsewhere Hangar has no quit key.
+            shortcut: cfg!(target_os = "macos").then_some(menu::QUIT_KEY),
+        });
+        let themes = THEMES
+            .iter()
+            .map(|(key, label)| MenuItem::Action {
+                id: format!("view.theme.{}", theme_slug(key)),
+                label: (*label).into(),
+                enabled: true,
+                checked: Some(self.cfg.theme == *key),
+                shortcut: None,
+            })
+            .collect();
+        vec![
+            Menu {
+                title: "Hangar".into(),
+                items: hangar,
+            },
+            Menu {
+                title: "View".into(),
+                items: vec![MenuItem::Submenu(Menu {
+                    title: "Theme".into(),
+                    items: themes,
+                })],
+            },
+            project,
+        ]
+    }
+
+    /// The actions for one project, greyed out without one. The Project menu shows them for the
+    /// selected project and the right-click menu for the row clicked: one list, so they can't
+    /// differ. The detail panel draws its Open and Inspect buttons from it too.
+    fn project_entries(&self, row: Option<&Row>) -> Vec<MenuItem> {
+        let action = MenuItem::action;
+        let has = |f: &dyn Fn(&Row) -> bool| row.is_some_and(f);
+        // While a scan writes, edits wait (SQLite has one writer), as in the detail panel.
+        let writable = !self.scanning();
+        let mut groups = vec![vec![
+            action("project.open_folder", "Open folder").enabled(has(&|r| !r.missing)),
+            action("project.open_origin", "Open origin")
+                .enabled(has(&|r| browser_url(&r.origin).is_some())),
+            action("project.copy_path", "Copy path").enabled(row.is_some()),
+        ]];
+        if self.embedded {
+            groups.push(vec![
+                action("project.rustdu", "Inspect in RustDU").enabled(has(&|r| !r.missing)),
+                action("project.redline", "Inspect in Redline").enabled(has(&|r| !r.missing)),
+            ]);
+        }
+        // Sessions and move targets only exist for some projects, as in the detail panel.
+        let mut more = Vec::new();
+        let selected =
+            row.is_some_and(|r| self.selected.as_ref().is_some_and(|s| s.path == r.path));
+        if selected && !self.resumable.is_empty() {
+            more.push(MenuItem::Submenu(Menu {
+                title: "Resume a session".into(),
+                items: self
+                    .resumable
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| action(&format!("project.resume.{i}"), &resume_label(s)))
+                    .collect(),
+            }));
+        }
+        if let Some(r) = row {
+            for (i, t) in self.move_targets(r).iter().enumerate() {
+                more.push(
+                    action(
+                        &format!("project.merge.{i}"),
+                        &format!("Merge into {}", t.path),
+                    )
+                    .enabled(writable),
+                );
+            }
+        }
+        groups.push(more);
+        groups.push(vec![
+            action("project.hide", "Hide from Hangar…").enabled(row.is_some() && writable),
+            action("project.forget", "Forget…").enabled(has(&|r| r.missing) && writable),
+        ]);
+        // These open the Clean section, where the project's name has to be typed first.
+        let deletable = writable
+            && has(&|r| {
+                scan::delete_guard(&r.path, &self.home, &self.cfg.roots, &self.data_dir).is_none()
+            });
+        groups.push(vec![
+            action("project.trash", "Move folder to Recycle Bin / Trash…").enabled(deletable),
+            action("project.delete", "Delete permanently…").enabled(deletable),
+            action("project.move", "Move folder…").enabled(deletable),
+        ]);
+        let mut entries = Vec::new();
+        for group in groups.into_iter().filter(|g| !g.is_empty()) {
+            if !entries.is_empty() {
+                entries.push(MenuItem::Separator);
+            }
+            entries.extend(group);
+        }
+        entries
+    }
+
+    /// Where a missing project may have moved: a project with the same repo or, without git,
+    /// the same folder name. Empty for a project whose folder is there.
+    fn move_targets(&self, sel: &Row) -> Vec<&Row> {
+        if !sel.missing {
+            return vec![];
+        }
+        let key = scan::origin_key(&sel.origin);
+        self.rows
+            .iter()
+            .filter(|r| !r.missing && r.path != sel.path)
+            .filter(|r| match &key {
+                Some(k) => scan::origin_key(&r.origin).as_ref() == Some(k),
+                None => r.name == sel.name,
+            })
+            .collect()
+    }
+
+    /// Does what a Project entry does, for the selected project.
+    fn project_action(&mut self, ctx: &egui::Context, cmd: ProjectCmd) {
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        match cmd {
+            ProjectCmd::OpenFolder => open(&sel.path),
+            ProjectCmd::OpenOrigin => {
+                if let Some(url) = browser_url(&sel.origin) {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            ProjectCmd::CopyPath => ctx.copy_text(sel.path.clone()),
+            // `missing` dates from the last scan; the folder can be gone since.
+            ProjectCmd::RustDu if self.embedded && is_folder(&sel.path) => {
+                self.links.push(Link::DiskUsage(PathBuf::from(&sel.path)));
+            }
+            ProjectCmd::Redline if self.embedded && is_folder(&sel.path) => {
+                self.links.push(Link::Processes(PathBuf::from(&sel.path)));
+            }
+            ProjectCmd::RustDu | ProjectCmd::Redline => {}
+            ProjectCmd::Resume(i) => {
+                if let Some(s) = self.resumable.get(i) {
+                    self.message = match resume(s, &self.cfg.terminal) {
+                        Ok(()) => format!("resuming {} session {}", tool_name(s), s.session),
+                        Err(e) => format!("resume failed: {e}"),
+                    };
+                }
+            }
+            _ if self.scanning() => {}
+            ProjectCmd::Merge(i) => {
+                let to = self.move_targets(&sel).get(i).map(|t| t.path.clone());
+                if let Some(to) = to {
+                    self.apply(Action::Merge(to));
+                }
+            }
+            ProjectCmd::Hide => self.confirm = Some((Action::Hide, sel.clone())),
+            ProjectCmd::Forget if sel.missing => self.confirm = Some((Action::Forget, sel.clone())),
+            ProjectCmd::Forget => {}
+            ProjectCmd::Folder => self.open_clean = true,
+        }
+    }
+
+    /// Does what the item with this id does. Unknown ids are ignored.
+    pub fn menu_action(&mut self, ctx: &egui::Context, id: &str) {
+        if self.failed.is_some() {
+            return;
+        }
+        match menu_cmd(id) {
+            Some(MenuCmd::Settings) => self.open_settings(),
+            Some(MenuCmd::CheckUpdates) => {
+                self.open_settings();
+                self.check_updates();
+            }
+            Some(MenuCmd::CleanUp) => self.show_clean = true,
+            Some(MenuCmd::Project(cmd)) => self.project_action(ctx, cmd),
+            // Not on a host's window or its shared context, whatever id it sends.
+            Some(MenuCmd::Quit | MenuCmd::Theme(_)) if self.embedded => {}
+            Some(MenuCmd::Quit) => self.quit(ctx),
+            Some(MenuCmd::Theme(key)) => {
+                self.cfg.theme = key.to_string();
+                apply_theme(ctx, key);
+                if let Err(e) = crate::save_config(&self.cfg_path, &self.cfg) {
+                    self.message = format!("theme not saved: {e}");
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The requests for sibling apps raised since the last call.
+    pub fn take_links(&mut self) -> Vec<Link> {
+        std::mem::take(&mut self.links)
+    }
+
     // Rows are loaded on launch/rescan/save only; egui repaints often and the list query isn't free.
     fn reload(&mut self) {
         match scan::list(&self.db, &self.cfg.excludes) {
@@ -215,6 +575,52 @@ impl App {
         // A rescan adds sessions, Clean trashes their logs.
         if let Some(sel) = &self.selected {
             self.resumable = scan::resumable(&self.db, &sel.path, 5);
+        }
+    }
+
+    /// Asks before Hide and Forget, wherever they were chosen: neither touches the folder, but
+    /// both take the project out of Hangar, Forget with its history.
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some((action, row)) = &self.confirm else {
+            return;
+        };
+        let forget = matches!(action, Action::Forget);
+        let (mut go, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("hangar confirm")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            let verb = if forget { "Forget" } else { "Hide" };
+            ui.heading(if forget {
+                format!("Forget {}?", row.name)
+            } else {
+                format!("Hide {} from Hangar?", row.name)
+            });
+            ui.weak(&row.path);
+            ui.label(if forget {
+                "Removes this project and its session history from Hangar; its folder is already gone. If the folder comes back or a new session runs there, the project reappears on the next scan, without the history it had."
+            } else {
+                "Adds its path to the excludes in config.toml, so Hangar no longer lists or scans it. The folder is not touched; remove the path from the excludes in Settings to bring it back."
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if ui.button(verb).clicked() {
+                    go = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if go {
+            if let Some((action, row)) = self.confirm.take() {
+                // It acts on the project it was asked for, whatever is selected by now.
+                self.select(row);
+                self.apply(action);
+            }
+        } else if cancel {
+            self.confirm = None;
         }
     }
 
@@ -363,6 +769,23 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
+    /// Hide to the tray instead of closing, and stay hidden after a --tray start.
+    fn window_visibility(&mut self, ctx: &egui::Context) {
+        if self.hidden && !self.has_tray() {
+            self.hidden = false;
+        }
+        if self.hidden {
+            // --tray start, or still hidden after closing: keep the window out of sight.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.has_tray() && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+            self.message = "Hangar keeps running in the tray".into();
+        }
+    }
+
     fn open_settings(&mut self) {
         if self.settings.is_none() {
             self.settings = Some(self.cfg.clone());
@@ -384,6 +807,7 @@ impl App {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         let scanning = self.scanning();
+        let (embedded, background) = (self.embedded, self.background());
         let Some(draft) = self.settings.as_mut() else {
             return;
         };
@@ -391,6 +815,7 @@ impl App {
         let (checking, update) = (self.update_check.is_some(), &self.update);
         let mut open = true;
         egui::Window::new("Settings")
+            .id(egui::Id::unique("hangar settings"))
             .open(&mut open)
             .resizable(false)
             .min_width(600.0)
@@ -404,15 +829,21 @@ impl App {
                 ui.weak("Whole folder names (Temp) or full paths. \"Hide from Hangar\" adds to this list.");
                 edit_list(ui, &mut draft.excludes, false);
                 ui.separator();
-                ui.strong("Background");
-                ui.checkbox(&mut draft.background, "Keep running in the tray when the window is closed");
-                ui.checkbox(&mut draft.autostart, "Start Hangar in the tray when I log in");
-                ui.horizontal(|ui| {
-                    ui.label("Rescan in the background every");
-                    ui.add(egui::DragValue::new(&mut draft.scan_minutes).range(1..=1440));
-                    ui.label("minutes");
-                });
-                ui.separator();
+                // The tray and the login entry belong to the standalone app: in a host they'd
+                // register the host's exe. The timer only runs in background mode.
+                if !embedded {
+                    ui.strong("Background");
+                    ui.checkbox(&mut draft.background, "Keep running in the tray when the window is closed");
+                    ui.checkbox(&mut draft.autostart, "Start Hangar in the tray when I log in");
+                }
+                if !embedded || background {
+                    ui.horizontal(|ui| {
+                        ui.label("Rescan in the background every");
+                        ui.add(egui::DragValue::new(&mut draft.scan_minutes).range(1..=1440));
+                        ui.label("minutes");
+                    });
+                    ui.separator();
+                }
                 ui.strong("Terminal");
                 ui.weak("Opens Resume a session; the tool's command is added at the end, e.g. wt -d . cmd /k. Empty: cmd on Windows, Terminal on macOS.");
                 ui.horizontal(|ui| {
@@ -431,6 +862,10 @@ impl App {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.weak(format!("Hangar {VERSION}"));
+                    // Hangar's own releases say nothing about the host's.
+                    if embedded {
+                        return;
+                    }
                     if checking {
                         ui.spinner();
                     } else if ui.button("Check for updates").clicked() {
@@ -485,6 +920,7 @@ impl App {
         let mut open = self.show_clean;
         let missing = self.rows.iter().filter(|r| r.missing).count();
         egui::Window::new("Clean up")
+            .id(egui::Id::unique("hangar clean up"))
             .open(&mut open)
             .resizable(false)
             .enabled(!self.scanning())
@@ -555,12 +991,26 @@ impl App {
 }
 
 impl App {
-    /// The selected project: facts, manual fields and clean-up actions. Returns the action clicked
-    /// and a clone clicked (to select it).
-    fn detail_panel(&mut self, ui: &mut egui::Ui, scanning: bool) -> (Option<Action>, Option<Row>) {
-        let (mut action, mut clicked) = (None, None);
+    /// The selected project: facts, manual fields and clean-up actions. Returns the action clicked,
+    /// a clone clicked (to select it) and the Project entry clicked.
+    fn detail_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        scanning: bool,
+    ) -> (Option<Action>, Option<Row>, Option<String>) {
+        let (mut action, mut clicked, mut entry) = (None, None, None);
+        let Some(current) = self.selected.clone() else {
+            return (None, None, None);
+        };
+        let entries = self.project_entries(Some(&current));
+        let move_targets: Vec<String> = self
+            .move_targets(&current)
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        let open_clean = std::mem::take(&mut self.open_clean);
         let Some(sel) = self.selected.as_mut() else {
-            return (None, None);
+            return (None, None, None);
         };
         let guard = scan::delete_guard(&sel.path, &self.home, &self.cfg.roots, &self.data_dir);
         let key = scan::origin_key(&sel.origin);
@@ -569,19 +1019,6 @@ impl App {
             .iter()
             .filter(|r| r.path != sel.path && key.is_some() && scan::origin_key(&r.origin) == key)
             .collect();
-        // A moved project looks like a new one with the same repo (or, without git, the same folder name).
-        let move_targets: Vec<&Row> = if sel.missing {
-            self.rows
-                .iter()
-                .filter(|r| !r.missing && r.path != sel.path)
-                .filter(|r| match &key {
-                    Some(k) => scan::origin_key(&r.origin).as_ref() == Some(k),
-                    None => r.name == sel.name,
-                })
-                .collect()
-        } else {
-            vec![]
-        };
         egui::Panel::right("detail")
             .resizable(true)
             .default_size(450.0)
@@ -628,34 +1065,26 @@ impl App {
                         ui.label("Folder is gone. If it moved, merge its history into the new location:");
                         for t in &move_targets {
                             if ui
-                                .button(format!("Merge into {}", t.path))
+                                .button(format!("Merge into {t}"))
                                 .on_hover_text("Moves sessions, fills empty tags/status/notes, and maps the old path to this one")
                                 .clicked()
                             {
-                                action = Some(Action::Merge(t.path.clone()));
+                                action = Some(Action::Merge(t.clone()));
                             }
                         }
                     }
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Open folder").clicked() {
-                        open(&sel.path);
+                for ids in DETAIL_BUTTONS {
+                    if let Some(id) = buttons(ui, &entries, ids) {
+                        entry = Some(id);
                     }
-                    if let Some(url) = browser_url(&sel.origin)
-                        && ui.button("Open origin").clicked()
-                    {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                    }
-                    if ui.button("Copy path").clicked() {
-                        ui.ctx().copy_text(sel.path.clone());
-                    }
-                });
+                }
                 if !self.resumable.is_empty() {
                     ui.collapsing("Resume a session", |ui| {
                         for s in &self.resumable {
-                            let tool = if s.tool == "claude" { "Claude Code" } else { "Codex" };
+                            let tool = tool_name(s);
                             if ui
-                                .button(format!("{tool}, {}", s.last))
+                                .button(resume_label(s))
                                 .on_hover_text(format!("Opens a terminal in {}", s.cwd))
                                 .clicked()
                             {
@@ -691,16 +1120,19 @@ impl App {
                     action = Some(Action::Save);
                 }
 
-                ui.collapsing("Clean", |ui| {
+                // Opened by the folder entries of the Project menu: they ask here, by name.
+                egui::CollapsingHeader::new("Clean")
+                    .open(open_clean.then_some(true))
+                    .show(ui, |ui| {
                     if ui
-                        .button("Hide from Hangar")
+                        .button("Hide from Hangar…")
                         .on_hover_text("Adds this path to excludes in config.toml")
                         .clicked()
                     {
                         action = Some(Action::Hide);
                     }
                     if ui
-                        .add_enabled(sel.missing, egui::Button::new("Forget"))
+                        .add_enabled(sel.missing, egui::Button::new("Forget…"))
                         .on_hover_text("Removes this project and its history from Hangar")
                         .on_disabled_hover_text(
                             "Only for missing projects; use Hide for existing ones",
@@ -728,7 +1160,10 @@ impl App {
                                 "Delete or move the folder{size}: type \"{}\" to confirm.",
                                 sel.name
                             ));
-                            ui.text_edit_singleline(&mut self.confirm_name);
+                            let name = ui.text_edit_singleline(&mut self.confirm_name);
+                            if open_clean {
+                                name.request_focus();
+                            }
                             let confirmed = self.confirm_name == sel.name;
                             if ui
                                 .add_enabled(
@@ -768,13 +1203,17 @@ impl App {
                 egui::ScrollArea::vertical().show(ui, |ui| ui.monospace(&self.full_text));
                 });
             });
-        (action, clicked)
+        (action, clicked, entry)
     }
 }
 
-impl eframe::App for App {
-    // Runs before every frame and, while the window is hidden, on each requested repaint.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    /// Background work for every frame (scan results, timers). Keyboard shortcuts are only
+    /// handled when `active` (the section is the one on screen).
+    pub fn logic(&mut self, ctx: &egui::Context, active: bool) {
+        if self.failed.is_some() {
+            return;
+        }
         self.poll_scan();
         if self.update_check.as_ref().is_some_and(|h| h.is_finished()) {
             let h = self.update_check.take().expect("checked above");
@@ -782,7 +1221,7 @@ impl eframe::App for App {
         }
         let background = self.background();
         #[cfg(any(windows, target_os = "macos"))]
-        {
+        if !self.embedded {
             if background && self.tray.is_none() && !self.tray_failed {
                 self.tray = tray::create(ctx, self.menu.0.clone());
                 self.tray_failed = self.tray.is_none();
@@ -796,24 +1235,21 @@ impl eframe::App for App {
                     tray::Cmd::Show => self.show(ctx),
                     tray::Cmd::Rescan => self.start_scan(),
                     tray::Cmd::Quit => self.quit(ctx),
-                    #[cfg(target_os = "macos")]
-                    tray::Cmd::Settings => {
-                        self.show(ctx);
-                        self.open_settings();
-                    }
                 }
             }
         }
-        // On macOS the app menu usually takes ⌘, before egui sees it.
-        if ctx.input_mut(|i| i.consume_shortcut(&SETTINGS_KEY)) {
+        // On macOS the menu bar usually takes ⌘, before egui sees it; when both see it, opening
+        // Settings twice is opening it once.
+        if active && ctx.input_mut(|i| i.consume_shortcut(&SETTINGS_KEY)) {
             self.open_settings();
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&RESCAN_KEY)) {
+        if active && ctx.input_mut(|i| i.consume_shortcut(&RESCAN_KEY)) {
             self.start_scan();
         }
         // A second `hangar` start leaves this file and exits; bring this window forward instead.
+        // Embedded, the file is for a standalone Hangar to find.
         let request = self.data_dir.join("show-request");
-        if request.exists() {
+        if !self.embedded && request.exists() {
             let _ = std::fs::remove_file(&request);
             self.show(ctx);
         }
@@ -822,67 +1258,40 @@ impl eframe::App for App {
             self.start_scan();
         }
         // Keep ticking even when idle: the show-request file and the scan timer are only seen on a frame.
-        if self.scanning() {
+        // Embedded, the host's window isn't woken every second for nothing: only while a thread
+        // is running or the scan timer is on.
+        if self.scanning() || (self.embedded && self.update_check.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(250));
-        } else {
+        } else if !self.embedded || background {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Draws the whole app into `ui`.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(e) = &self.failed {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Hangar failed to start: {e}"),
+                );
+            });
+            return;
+        }
         let ctx = ui.ctx().clone();
-        if self.hidden && !self.has_tray() {
-            self.hidden = false;
+        if !self.embedded {
+            self.window_visibility(&ctx);
         }
-        if self.hidden {
-            // --tray start, or still hidden after closing: keep the window out of sight.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-        if ctx.input(|i| i.viewport().close_requested()) && self.has_tray() && !self.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.hidden = true;
-            self.message = "Hangar keeps running in the tray".into();
-        }
+        self.confirm_dialog(&ctx);
         let scanning = self.scanning();
         egui::Panel::top("top").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("Hangar", |ui| {
-                    let key = ui.ctx().format_shortcut(&SETTINGS_KEY);
-                    if ui
-                        .add(egui::Button::new("Settings…").shortcut_text(key))
-                        .clicked()
-                    {
-                        self.open_settings();
-                    }
-                    if ui.button("Check for updates").clicked() {
-                        self.open_settings();
-                        self.check_updates();
-                    }
-                    if ui.button("Clean up…").clicked() {
-                        self.show_clean = true;
-                    }
-                    ui.separator();
-                    if ui.button("Quit Hangar").clicked() {
-                        self.quit(&ctx);
-                    }
-                });
-                ui.menu_button("View", |ui| {
-                    ui.menu_button("Theme", |ui| {
-                        for (key, label) in THEMES {
-                            if ui
-                                .radio_value(&mut self.cfg.theme, key.to_string(), label)
-                                .changed()
-                            {
-                                apply_theme(ui.ctx(), key);
-                                if let Err(e) = crate::save_config(&self.cfg_path, &self.cfg) {
-                                    self.message = format!("theme not saved: {e}");
-                                }
-                            }
-                        }
-                    });
-                });
-            });
+            // On a Mac the menus are in the menu bar; embedded, the host shows them.
+            if !self.embedded
+                && !cfg!(target_os = "macos")
+                && let Some(id) = menu::show(ui, &self.menus())
+            {
+                self.menu_action(&ctx, &id);
+            }
             ui.horizontal(|ui| {
                 ui.label("Filter");
                 ui.text_edit_singleline(&mut self.filter);
@@ -915,11 +1324,23 @@ impl eframe::App for App {
             self.settings_window(&ctx);
         }
 
-        let (action, mut clicked) = self.detail_panel(ui, scanning);
+        let (action, mut clicked, entry) = self.detail_panel(ui, scanning);
         let mut toggle: Option<String> = None;
-        if let Some(a) = action {
-            self.apply(a);
+        match action {
+            // The detail panel's Hide and Forget ask first, as the menus do.
+            Some(a @ (Action::Hide | Action::Forget)) => {
+                if let Some(sel) = self.selected.clone() {
+                    self.confirm = Some((a, sel));
+                }
+            }
+            Some(a) => self.apply(a),
+            None => {}
         }
+        if let Some(id) = entry {
+            self.menu_action(&ctx, &id);
+        }
+        // A right-click menu entry: the row it was chosen on, and the entry's id.
+        let mut chosen: Option<(Row, String)> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             let f = self.filter.to_lowercase();
@@ -953,7 +1374,7 @@ impl eframe::App for App {
                             };
                             let pads = self.scratch.get(&r.path);
                             let open_now = self.expanded.contains(&r.path);
-                            ui.horizontal(|ui| {
+                            let name_cell = ui.horizontal(|ui| {
                                 match pads {
                                     Some(p) => {
                                         let arrow = if open_now { "▾" } else { "▸" };
@@ -970,48 +1391,73 @@ impl eframe::App for App {
                                     }
                                     None => ui.add_space(ui.spacing().interact_size.y + 2.0),
                                 }
-                                if ui
-                                    .selectable_label(is_sel, name)
-                                    .on_hover_text(&r.path)
-                                    .clicked()
-                                {
-                                    clicked = Some(r.clone());
-                                }
+                                ui.selectable_label(is_sel, name).on_hover_text(&r.path)
                             });
-                            ui.label(
+                            // Every cell is part of the row: a click on its text selects the row
+                            // and a right-click opens the row's menu, rather than selecting text.
+                            let cell = |ui: &mut egui::Ui, text: egui::RichText| {
+                                ui.add(
+                                    egui::Label::new(text)
+                                        .selectable(false)
+                                        .sense(egui::Sense::click()),
+                                )
+                            };
+                            let warn = ui.visuals().warn_fg_color;
+                            let mut row = name_cell.inner;
+                            row = row.union(cell(
+                                ui,
                                 Path::new(&r.path)
                                     .parent()
-                                    .map_or(String::new(), |p| p.display().to_string()),
-                            );
+                                    .map_or(String::new(), |p| p.display().to_string())
+                                    .into(),
+                            ));
                             // Derived statuses are dimmed so hand-set ones stand out.
-                            if r.status.is_empty() {
-                                ui.weak(&r.shown_status);
+                            row = row.union(if r.status.is_empty() {
+                                cell(ui, egui::RichText::new(&r.shown_status).weak())
                             } else {
-                                ui.label(&r.status);
-                            }
-                            if r.at_risk {
-                                ui.colored_label(ui.visuals().warn_fg_color, scan::git_label(r));
+                                cell(ui, egui::RichText::new(&r.status))
+                            });
+                            let git = scan::git_label(r);
+                            row = row.union(if r.at_risk {
+                                cell(ui, egui::RichText::new(&git).color(warn))
+                            } else if git == "?" {
+                                cell(ui, egui::RichText::new(&git)).on_hover_text(UNKNOWN_GIT)
                             } else {
-                                let label = scan::git_label(r);
-                                let cell = ui.label(&label);
-                                if label == "?" {
-                                    cell.on_hover_text(UNKNOWN_GIT);
-                                }
-                            }
-                            ui.label(&r.stack);
-                            ui.label(if r.clones > 0 {
+                                cell(ui, egui::RichText::new(&git))
+                            });
+                            let size = r.disk_bytes.map_or(String::new(), disk_size);
+                            let clones = if r.clones > 0 {
                                 r.clones.to_string()
                             } else {
                                 String::new()
-                            });
-                            ui.label(r.disk_bytes.map_or(String::new(), disk_size));
-                            ui.label(&r.tags);
-                            ui.label(&r.tools);
-                            ui.label(r.sessions.to_string());
-                            ui.label(hours(r.active_secs));
-                            ui.label(hours(r.week_secs));
-                            ui.label(r.last_active.get(..16).unwrap_or("").replace('T', " "));
-                            ui.label(r.description.chars().take(120).collect::<String>());
+                            };
+                            for text in [
+                                r.stack.clone(),
+                                clones,
+                                size,
+                                r.tags.clone(),
+                                r.tools.clone(),
+                                r.sessions.to_string(),
+                                hours(r.active_secs),
+                                hours(r.week_secs),
+                                r.last_active.get(..16).unwrap_or("").replace('T', " "),
+                                r.description.chars().take(120).collect::<String>(),
+                            ] {
+                                row = row.union(cell(ui, text.into()));
+                            }
+                            if row.clicked() || row.secondary_clicked() {
+                                clicked = Some(r.clone());
+                            }
+                            // The right-click selects the row, the detail panel appears and the
+                            // row's own id shifts; a menu keyed by it would never open.
+                            egui::Popup::context_menu(&row)
+                                .id(egui::Id::unique(("hangar row menu", &r.path)))
+                                .show(|ui| {
+                                    let entries = self.project_entries(Some(r));
+                                    if let Some(id) = menu::items(ui, &entries) {
+                                        chosen = Some((r.clone(), id));
+                                    }
+                                });
                             ui.end_row();
                             for p in pads.filter(|_| open_now).into_iter().flatten() {
                                 let short = p.session.get(..8).unwrap_or(&p.session);
@@ -1042,6 +1488,12 @@ impl eframe::App for App {
         });
         if let Some(r) = clicked {
             self.select(r);
+        }
+        if let Some((r, id)) = chosen {
+            if self.selected.as_ref().is_none_or(|s| s.path != r.path) {
+                self.select(r);
+            }
+            self.menu_action(&ctx, &id);
         }
         if let Some(p) = toggle
             && !self.expanded.remove(&p)
@@ -1078,6 +1530,7 @@ fn edit_list(ui: &mut egui::Ui, list: &mut Vec<String>, dirs: bool) {
 #[cfg(any(windows, target_os = "macos"))]
 mod tray {
     use eframe::egui;
+    use std::sync::Arc;
     use std::sync::mpsc::Sender;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -1086,26 +1539,28 @@ mod tray {
         Show,
         Rescan,
         Quit,
-        #[cfg(target_os = "macos")]
-        Settings,
     }
 
-    /// One handler for every native menu: muda keeps only the last one set. Handlers run outside
-    /// egui; they queue a command and wake the (possibly hidden) window.
+    /// One handler for every native menu (tray and, on a Mac, the menu bar): muda keeps only the
+    /// last one set. Handlers run outside egui; they queue a command and wake the (possibly
+    /// hidden) window.
     pub fn listen(ctx: &egui::Context, tx: Sender<Cmd>) {
         let ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+            #[cfg(target_os = "macos")]
+            if crate::menu::route(e.id.as_ref()) {
+                ctx.request_repaint();
+                return;
+            }
             let cmd = match e.id.as_ref() {
                 "open" => Cmd::Show,
                 "rescan" => Cmd::Rescan,
                 "quit" => Cmd::Quit,
-                #[cfg(target_os = "macos")]
-                "settings" => Cmd::Settings,
                 _ => return,
             };
             let _ = tx.send(cmd);
             ctx.request_repaint();
-        }));
+        })));
     }
 
     pub fn create(ctx: &egui::Context, tx: Sender<Cmd>) -> Option<TrayIcon> {
@@ -1140,48 +1595,6 @@ mod tray {
             }
         }));
         Some(tray)
-    }
-
-    /// Replaces winit's default app menu, adding Settings… ⌘, where Mac users look for it.
-    #[cfg(target_os = "macos")]
-    pub fn app_menu() {
-        use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
-        use tray_icon::menu::{AboutMetadata, Submenu};
-        let key = |code| Some(Accelerator::new(Modifiers::META, code));
-        let about = AboutMetadata {
-            version: Some(super::VERSION.into()),
-            ..Default::default()
-        };
-        let app = Submenu::new("Hangar", true);
-        let window = Submenu::new("Window", true);
-        let menu = Menu::new();
-        let built = app
-            .append_items(&[
-                &PredefinedMenuItem::about(Some("About Hangar"), Some(about)),
-                &PredefinedMenuItem::separator(),
-                &MenuItem::with_id("settings", "Settings…", true, key(Code::Comma)),
-                &PredefinedMenuItem::separator(),
-                &PredefinedMenuItem::services(None),
-                &PredefinedMenuItem::separator(),
-                &PredefinedMenuItem::hide(None),
-                &PredefinedMenuItem::hide_others(None),
-                &PredefinedMenuItem::show_all(None),
-                &PredefinedMenuItem::separator(),
-                // Our own Quit, so background mode really quits instead of hiding.
-                &MenuItem::with_id("quit", "Quit Hangar", true, key(Code::KeyQ)),
-            ])
-            .and_then(|()| {
-                window.append_items(&[
-                    &PredefinedMenuItem::minimize(None),
-                    &PredefinedMenuItem::fullscreen(None),
-                ])
-            })
-            .and_then(|()| menu.append_items(&[&app, &window]));
-        if built.is_ok() {
-            menu.init_for_nsapp();
-            // NSApp keeps the menu for the life of the app; muda must not tear down its items.
-            std::mem::forget(menu);
-        }
     }
 }
 
@@ -1274,6 +1687,462 @@ fn release_tag(out: &str) -> Option<String> {
 fn newer(latest: &str, current: &str) -> bool {
     let parts = |s: &str| -> Vec<u64> { s.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
     parts(latest) > parts(current)
+}
+
+/// The jumps to the sibling apps of the Patina suite: a row of buttons in the detail panel, the
+/// items of a project row's context menu.
+/// The detail panel's rows of buttons, as ids of Project entries.
+const DETAIL_BUTTONS: [&[&str]; 2] = [
+    &[
+        "project.open_folder",
+        "project.open_origin",
+        "project.copy_path",
+    ],
+    &["project.rustdu", "project.redline"],
+];
+
+/// Draws the enabled entries among `ids` as a row of buttons; returns the id clicked.
+fn buttons(ui: &mut egui::Ui, entries: &[MenuItem], ids: &[&str]) -> Option<String> {
+    let shown: Vec<(&String, &String)> = entries
+        .iter()
+        .filter_map(|e| match e {
+            MenuItem::Action {
+                id,
+                label,
+                enabled: true,
+                ..
+            } if ids.contains(&id.as_str()) => Some((id, label)),
+            _ => None,
+        })
+        .collect();
+    if shown.is_empty() {
+        return None;
+    }
+    ui.horizontal(|ui| {
+        let mut clicked = None;
+        for (id, label) in shown {
+            let mut button = ui.button(label);
+            if let Some(tip) = project_tip(id) {
+                button = button.on_hover_text(tip);
+            }
+            if button.clicked() {
+                clicked = Some(id.clone());
+            }
+        }
+        clicked
+    })
+    .inner
+}
+
+fn project_tip(id: &str) -> Option<&'static str> {
+    match id {
+        "project.rustdu" => Some("Disk usage of the project folder"),
+        "project.redline" => Some(
+            "The processes running from, working in or holding a file open in the project folder",
+        ),
+        _ => None,
+    }
+}
+
+fn tool_name(s: &scan::Resumable) -> &'static str {
+    if s.tool == "claude" {
+        "Claude Code"
+    } else {
+        "Codex"
+    }
+}
+
+fn resume_label(s: &scan::Resumable) -> String {
+    format!("{}, {}", tool_name(s), s.last)
+}
+
+/// What a menu id does; the one list of ids `menus` may use.
+#[derive(Debug, PartialEq)]
+enum MenuCmd {
+    Settings,
+    CheckUpdates,
+    CleanUp,
+    Quit,
+    /// A key of `THEMES`.
+    Theme(&'static str),
+    Project(ProjectCmd),
+}
+
+/// What an entry of the Project menu (and a row's right-click menu) does.
+#[derive(Debug, PartialEq)]
+enum ProjectCmd {
+    OpenFolder,
+    OpenOrigin,
+    CopyPath,
+    RustDu,
+    Redline,
+    /// The nth of `App::resumable`.
+    Resume(usize),
+    /// Into the nth of `App::move_targets`.
+    Merge(usize),
+    Hide,
+    Forget,
+    /// Trash, delete or move the folder: opens the Clean section, which asks for the name.
+    Folder,
+}
+
+fn menu_cmd(id: &str) -> Option<MenuCmd> {
+    match id {
+        "hangar.settings" => Some(MenuCmd::Settings),
+        "hangar.check_updates" => Some(MenuCmd::CheckUpdates),
+        "hangar.clean_up" => Some(MenuCmd::CleanUp),
+        "hangar.quit" => Some(MenuCmd::Quit),
+        "project.open_folder" => Some(MenuCmd::Project(ProjectCmd::OpenFolder)),
+        "project.open_origin" => Some(MenuCmd::Project(ProjectCmd::OpenOrigin)),
+        "project.copy_path" => Some(MenuCmd::Project(ProjectCmd::CopyPath)),
+        "project.rustdu" => Some(MenuCmd::Project(ProjectCmd::RustDu)),
+        "project.redline" => Some(MenuCmd::Project(ProjectCmd::Redline)),
+        "project.hide" => Some(MenuCmd::Project(ProjectCmd::Hide)),
+        "project.forget" => Some(MenuCmd::Project(ProjectCmd::Forget)),
+        "project.trash" | "project.delete" | "project.move" => {
+            Some(MenuCmd::Project(ProjectCmd::Folder))
+        }
+        _ if id.starts_with("project.") => {
+            let (kind, n) = id.strip_prefix("project.")?.split_once('.')?;
+            let n = n.parse().ok()?;
+            match kind {
+                "resume" => Some(MenuCmd::Project(ProjectCmd::Resume(n))),
+                "merge" => Some(MenuCmd::Project(ProjectCmd::Merge(n))),
+                _ => None,
+            }
+        }
+        _ => {
+            let slug = id.strip_prefix("view.theme.")?;
+            let (key, _) = THEMES.iter().find(|(key, _)| theme_slug(key) == slug)?;
+            Some(MenuCmd::Theme(key))
+        }
+    }
+}
+
+/// The System theme's config value is empty; an id needs a word.
+fn theme_slug(key: &str) -> &str {
+    if key.is_empty() { "system" } else { key }
+}
+
+/// `hangar --patina-module`: Hangar drawn inside the Patina window from this process, opened as
+/// `App::embedded` is (no tray, theme, window or single-window lock).
+pub fn serve_module() -> std::io::Result<()> {
+    crate::module::serve("Hangar", env!("CARGO_PKG_VERSION"), App::embedded)
+}
+
+impl crate::module::Module for App {
+    fn logic(&mut self, ctx: &egui::Context, active: bool) {
+        App::logic(self, ctx, active);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        App::ui(self, ui);
+    }
+
+    fn menus(&self) -> Vec<Menu> {
+        App::menus(self)
+    }
+
+    fn menu_action(&mut self, ctx: &egui::Context, id: &str) {
+        App::menu_action(self, ctx, id);
+    }
+
+    fn take_links(&mut self) -> Vec<crate::module::Link> {
+        use crate::module::Link as Wire;
+        App::take_links(self)
+            .into_iter()
+            .map(|link| match link {
+                Link::DiskUsage(folder) => Wire::DiskUsage(folder),
+                Link::Processes(folder) => Wire::Processes(folder),
+            })
+            .collect()
+    }
+
+    fn open(&mut self, request: crate::module::Request) {
+        use crate::module::Request;
+        match request {
+            Request::Folder(folder) => self.open_project(&folder),
+            Request::Search(text) => self.filter = text,
+            // Hangar knows folders, not processes.
+            Request::Pid(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_app(embedded: bool) -> App {
+    let db = Connection::open_in_memory().unwrap();
+    let cfg = toml::from_str("theme = \"dark\"").unwrap();
+    let mut app = App::new(db, PathBuf::new(), PathBuf::new(), cfg, PathBuf::new());
+    app.embedded = embedded;
+    app
+}
+
+#[cfg(test)]
+fn action_ids(menus: &[Menu]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for item in menus.iter().flat_map(|m| &m.items) {
+        match item {
+            MenuItem::Action { id, .. } => ids.push(id.clone()),
+            MenuItem::Submenu(m) => ids.extend(action_ids(std::slice::from_ref(m))),
+            MenuItem::Separator => {}
+        }
+    }
+    ids
+}
+
+#[test]
+fn every_menu_id_is_unique_and_handled() {
+    for embedded in [false, true] {
+        let ids = action_ids(&test_app(embedded).menus());
+        let unique: HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
+        for id in &ids {
+            assert!(menu_cmd(id).is_some(), "{id} does nothing");
+        }
+    }
+    assert_eq!(
+        action_ids(&test_app(false).menus()),
+        [
+            "hangar.settings",
+            "hangar.check_updates",
+            "hangar.clean_up",
+            "hangar.quit",
+            "view.theme.system",
+            "view.theme.dark",
+            "view.theme.light",
+            "view.theme.hangar",
+            "project.open_folder",
+            "project.open_origin",
+            "project.copy_path",
+            "project.hide",
+            "project.forget",
+            "project.trash",
+            "project.delete",
+            "project.move"
+        ]
+    );
+    assert_eq!(
+        menu_cmd("project.resume.2"),
+        Some(MenuCmd::Project(ProjectCmd::Resume(2)))
+    );
+    assert_eq!(
+        menu_cmd("project.merge.0"),
+        Some(MenuCmd::Project(ProjectCmd::Merge(0)))
+    );
+    assert_eq!(menu_cmd("project.resume.x"), None);
+    assert_eq!(menu_cmd("project.unknown"), None);
+    assert_eq!(
+        menu_cmd("view.theme.hangar"),
+        Some(MenuCmd::Theme("hangar"))
+    );
+    assert_eq!(menu_cmd("view.theme."), None);
+    assert_eq!(menu_cmd("file.open"), None);
+}
+
+#[test]
+fn menus_tick_the_theme_in_use() {
+    let menus = test_app(false).menus();
+    let MenuItem::Submenu(theme) = &menus[1].items[0] else {
+        panic!("View starts with Theme");
+    };
+    let ticked: Vec<&str> = theme
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MenuItem::Action {
+                label,
+                checked: Some(true),
+                ..
+            } => Some(label.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ticked, ["Dark"]);
+}
+
+#[test]
+fn embedded_menus_leave_the_window_to_the_host() {
+    let mut app = test_app(true);
+    let menus = app.menus();
+    let titles: Vec<&str> = menus.iter().map(|m| m.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["Hangar", "Project"],
+        "no View menu: the host owns the theme"
+    );
+    assert_eq!(
+        action_ids(&menus[..1]),
+        ["hangar.settings", "hangar.clean_up"]
+    );
+    // A host that sends them anyway changes nothing.
+    let ctx = egui::Context::default();
+    app.menu_action(&ctx, "view.theme.light");
+    app.menu_action(&ctx, "hangar.quit");
+    assert_eq!(app.cfg.theme, "dark");
+    assert!(!app.quitting);
+    app.menu_action(&ctx, "hangar.clean_up");
+    assert!(app.show_clean);
+}
+
+#[test]
+fn the_right_click_menu_is_the_project_menu() {
+    let dir = std::env::temp_dir().join(format!("hangar-menu-test-{}", std::process::id()));
+    let folder = dir.join("app");
+    std::fs::create_dir_all(&folder).unwrap();
+    let here = Row {
+        path: folder.display().to_string(),
+        name: "app".into(),
+        origin: "git@github.com:a/app.git".into(),
+        ..Default::default()
+    };
+    // Moved away: the project with the same repo is where its history can go.
+    let gone = Row {
+        path: dir.join("old").join("app").display().to_string(),
+        name: "app".into(),
+        origin: "https://github.com/a/app".into(),
+        missing: true,
+        ..Default::default()
+    };
+    let enabled = |items: &[MenuItem]| -> Vec<(String, bool)> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action { id, enabled, .. } => Some((id.clone(), *enabled)),
+                _ => None,
+            })
+            .collect()
+    };
+    for embedded in [false, true] {
+        let mut app = test_app(embedded);
+        app.home = dir.join("home");
+        app.data_dir = dir.join("data");
+        app.rows = vec![here.clone(), gone.clone()];
+        let project_menu = |app: &App| {
+            app.menus()
+                .into_iter()
+                .find(|m| m.title == "Project")
+                .expect("a Project menu")
+                .items
+        };
+        // Nothing selected: the menu bar has every entry greyed out.
+        assert!(enabled(&project_menu(&app)).iter().all(|(_, on)| !on));
+        for r in [&here, &gone] {
+            app.select(r.clone());
+            let bar = project_menu(&app);
+            let row = app.project_entries(Some(r));
+            // Labels, order, separators and what is greyed out.
+            assert_eq!(row, bar, "{}", r.path);
+            assert_eq!(enabled(&row), enabled(&bar));
+            for (id, _) in enabled(&row) {
+                assert!(menu_cmd(&id).is_some(), "{id} does nothing");
+            }
+        }
+        let on =
+            |r: &Row, id: &str| enabled(&app.project_entries(Some(r))).contains(&(id.into(), true));
+        assert!(on(&here, "project.trash") && on(&here, "project.hide"));
+        assert!(!on(&here, "project.forget") && !on(&gone, "project.trash"));
+        assert!(on(&gone, "project.forget") && !on(&gone, "project.open_folder"));
+        assert!(on(&gone, "project.merge.0"));
+        assert_eq!(on(&here, "project.rustdu"), embedded);
+
+        // Delete and move only open the Clean section, which asks for the name first.
+        app.select(here.clone());
+        let ctx = egui::Context::default();
+        for id in ["project.trash", "project.delete", "project.move"] {
+            app.menu_action(&ctx, id);
+            assert!(std::mem::take(&mut app.open_clean), "{id}");
+            assert!(folder.is_dir(), "{id} touched the folder");
+        }
+        app.menu_action(&ctx, "project.rustdu");
+        app.menu_action(&ctx, "project.redline");
+        assert_eq!(app.take_links().len(), if embedded { 2 } else { 0 });
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hide_and_forget_ask_before_they_act() {
+    let ctx = egui::Context::default();
+    let mut app = test_app(false);
+    let gone = Row {
+        path: "/work/gone".into(),
+        name: "gone".into(),
+        missing: true,
+        ..Default::default()
+    };
+    app.selected = Some(gone);
+    let excludes = app.cfg.excludes.clone();
+    app.menu_action(&ctx, "project.hide");
+    assert!(matches!(&app.confirm, Some((Action::Hide, r)) if r.path == "/work/gone"));
+    assert_eq!(
+        app.cfg.excludes, excludes,
+        "nothing is hidden before the yes"
+    );
+    app.confirm = None;
+    app.menu_action(&ctx, "project.forget");
+    assert!(matches!(&app.confirm, Some((Action::Forget, r)) if r.path == "/work/gone"));
+    assert!(
+        app.selected.is_some(),
+        "nothing is forgotten before the yes"
+    );
+}
+
+#[test]
+fn module_requests_open_a_project_or_a_search() {
+    use crate::module::{Module, Request};
+    let mut app = test_app(true);
+    app.open(Request::Search("hangar".into()));
+    assert_eq!(app.filter, "hangar");
+    // Hangar has no processes to show: the view stays as it was.
+    app.open(Request::Pid(1));
+    assert_eq!(app.filter, "hangar");
+    // A folder no project owns becomes a search for its name.
+    app.open(Request::Folder(PathBuf::from("/work/unknown-app")));
+    assert_eq!(app.filter, "unknown-app");
+    assert!(app.selected.is_none());
+}
+
+#[test]
+fn module_links_go_to_rustdu_and_redline() {
+    use crate::module::{Link as Wire, Module};
+    let mut app = test_app(true);
+    let folder = PathBuf::from("/work/app");
+    app.links = vec![
+        Link::DiskUsage(folder.clone()),
+        Link::Processes(folder.clone()),
+    ];
+    assert_eq!(
+        Module::take_links(&mut app),
+        [Wire::DiskUsage(folder.clone()), Wire::Processes(folder)]
+    );
+    assert!(Module::take_links(&mut app).is_empty(), "handed out once");
+}
+
+/// The project `folder` belongs to: the one at that path, else its nearest ancestor.
+fn owner<'a>(projects: impl IntoIterator<Item = &'a str>, folder: &Path) -> Option<&'a str> {
+    // Whole path segments: /work/app doesn't own /work/app-old. The longest ancestor is the nearest.
+    projects
+        .into_iter()
+        .filter(|p| !p.is_empty() && folder.starts_with(p))
+        .max_by_key(|p| p.len())
+}
+
+#[test]
+fn owner_is_the_project_itself_or_its_nearest_ancestor() {
+    let projects = ["/work", "/work/app", "/work/app/vendor/lib", "/other", ""];
+    let owner = |folder: &str| owner(projects, Path::new(folder));
+    assert_eq!(owner("/work/app"), Some("/work/app"));
+    assert_eq!(owner("/work/app/"), Some("/work/app"));
+    assert_eq!(owner("/work/app/src/bin"), Some("/work/app"));
+    assert_eq!(
+        owner("/work/app/vendor/lib/src"),
+        Some("/work/app/vendor/lib")
+    );
+    assert_eq!(owner("/work/notes"), Some("/work"));
+    assert_eq!(owner("/work/app-old"), Some("/work"));
+    assert_eq!(owner("/elsewhere/app"), None);
+    assert_eq!(owner("/"), None);
 }
 
 // The path can come from a session log: a file or an unreachable share would be launched, not browsed.

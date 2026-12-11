@@ -1,6 +1,6 @@
 # Change the theme
 
-Pick a theme under **View → Theme** in the menu bar:
+Pick a theme under **View → Theme** in the menu bar (at the top of the window on Windows and Linux, the Mac menu bar on macOS):
 
 - **System** follows your OS's light or dark mode (default).
 - **Dark** and **Light** are egui's standard themes.

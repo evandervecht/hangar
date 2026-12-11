@@ -888,7 +888,7 @@ fn hostname() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Row {
     pub path: String,
     pub name: String,
