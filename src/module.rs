@@ -1,7 +1,9 @@
 //! The Patina module protocol: an app started with `--patina-module` draws inside the Patina
 //! window from a process of its own. Patina sends it input and the look, it sends back what to
 //! paint, its menus and its links. This file is the same in Patina and in every app that can be
-//! a module: change it in all of them at once, and bump `PROTOCOL` when the messages change.
+//! a module: change it in all of them at once. A change that older sides could not read bumps
+//! `PROTOCOL`; a message added at the end of an enum, used only with a side that named it, bumps
+//! `REVISION` instead, so that either side may be the older one.
 //!
 //! The messages go over stdin and stdout (stderr is for logs), each as a little-endian `u32`
 //! length followed by that many bytes of postcard, a compact serde format.
@@ -11,11 +13,20 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
 /// The version of the messages below. Patina and a module only talk when theirs are equal.
 pub const PROTOCOL: u32 = 1;
+
+/// The newest additions to `PROTOCOL` this file speaks, named after the hello. Both sides use
+/// the lower of the two revisions: 0 is protocol 1 as Patina 0.2.0 and Spare 0.2.0 speak it,
+/// which never look past the hello; 1 adds file panels (`FromModule::Dialog`).
+pub const REVISION: u32 = 1;
+
+/// What a module shows when its Patina is too old to show a file panel for it.
+pub const NO_PANELS: &str = "Update Patina to choose files here";
 
 /// The argument that starts an app as a module instead of a window.
 pub const ARG: &str = "--patina-module";
@@ -128,6 +139,195 @@ pub fn menus_from_wire(menus: Vec<Menu>) -> Vec<crate::menu::Menu> {
         .collect()
 }
 
+/// A file panel of the system, which a module asks Patina to show on its window.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dialog {
+    /// The app's name for what the answer is for; the answer comes back with it.
+    pub id: String,
+    pub kind: DialogKind,
+    pub title: String,
+    /// Where the panel opens.
+    pub directory: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum DialogKind {
+    Save {
+        default_name: String,
+        filters: Vec<Filter>,
+    },
+    Open {
+        filters: Vec<Filter>,
+    },
+    Folder,
+}
+
+/// Files of one kind a panel offers: "Redline recording", `["redline"]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Filter {
+    pub name: String,
+    pub extensions: Vec<String>,
+}
+
+impl Dialog {
+    fn new(id: &str, title: &str, kind: DialogKind) -> Dialog {
+        Dialog {
+            id: id.to_string(),
+            kind,
+            title: title.to_string(),
+            directory: None,
+        }
+    }
+
+    pub fn save(id: &str, title: &str, default_name: &str) -> Dialog {
+        let kind = DialogKind::Save {
+            default_name: default_name.to_string(),
+            filters: Vec::new(),
+        };
+        Dialog::new(id, title, kind)
+    }
+
+    pub fn open(id: &str, title: &str) -> Dialog {
+        let kind = DialogKind::Open {
+            filters: Vec::new(),
+        };
+        Dialog::new(id, title, kind)
+    }
+
+    pub fn folder(id: &str, title: &str) -> Dialog {
+        Dialog::new(id, title, DialogKind::Folder)
+    }
+
+    /// A folder panel shows no files, so it takes no filter.
+    pub fn filter(mut self, name: &str, extensions: &[&str]) -> Dialog {
+        if let DialogKind::Save { filters, .. } | DialogKind::Open { filters } = &mut self.kind {
+            filters.push(Filter {
+                name: name.to_string(),
+                extensions: extensions.iter().map(|e| e.to_string()).collect(),
+            });
+        }
+        self
+    }
+
+    pub fn directory(mut self, directory: impl Into<PathBuf>) -> Dialog {
+        self.directory = Some(directory.into());
+        self
+    }
+}
+
+/// Shows the panel with rfd and waits for it: `panel` is a fresh `rfd::FileDialog`, which
+/// Patina gives its window as the parent.
+pub fn show(dialog: &Dialog, panel: rfd::FileDialog) -> Option<PathBuf> {
+    let mut panel = panel.set_title(&dialog.title);
+    if let Some(directory) = &dialog.directory {
+        panel = panel.set_directory(directory);
+    }
+    let with = |mut panel: rfd::FileDialog, filters: &[Filter]| {
+        for filter in filters {
+            panel = panel.add_filter(&filter.name, filter.extensions.as_slice());
+        }
+        panel
+    };
+    match &dialog.kind {
+        DialogKind::Save {
+            default_name,
+            filters,
+        } => with(panel.set_file_name(default_name), filters).save_file(),
+        DialogKind::Open { filters } => with(panel, filters).pick_file(),
+        DialogKind::Folder => panel.pick_folder(),
+    }
+}
+
+/// Who shows an app's file panels.
+#[derive(Clone, Default)]
+enum Shows {
+    /// The app has a window of its own, or is compiled into Patina's: rfd, here and now.
+    #[default]
+    Here,
+    /// The app is a module, and Patina shows them on its window.
+    Patina(Sender<FromModule>),
+    /// The app is a module of a Patina that cannot show them.
+    Nobody,
+}
+
+/// Kept in the app's context, so that the app asks for a panel the same way wherever it runs.
+#[derive(Default)]
+struct Panels {
+    shows: Shows,
+    /// Asked of Patina and not answered yet: one panel at a time.
+    waiting: Option<String>,
+    answers: Vec<(String, Option<PathBuf>)>,
+    /// Until when (input time) `NO_PANELS` is shown.
+    notice_until: Option<f64>,
+}
+
+fn panels(ctx: &egui::Context) -> Arc<Mutex<Panels>> {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Arc<Mutex<Panels>>>(egui::Id::unique("patina.module.panels"))
+            .clone()
+    })
+}
+
+/// Asks for a file panel; the answer is picked up with `answer`, in this frame or a later
+/// one. In a window of its own the app gets rfd's panel at once, which holds the window until
+/// it is answered; as a module Patina shows it on its window. A Patina too old for panels
+/// gets a short notice instead, and the answer is None as for a cancelled panel.
+pub fn ask(ctx: &egui::Context, dialog: Dialog) {
+    let shared = panels(ctx);
+    let shows = shared.lock().unwrap().shows.clone();
+    // Not under the lock: the panel runs the event loop until it is answered.
+    let path = match shows {
+        Shows::Here => show(&dialog, rfd::FileDialog::new()),
+        Shows::Patina(tx) => {
+            let mut panels = shared.lock().unwrap();
+            if panels.waiting.is_none() {
+                panels.waiting = Some(dialog.id.clone());
+                let _ = tx.send(FromModule::Dialog(dialog));
+                return;
+            }
+            // Patina shows one at a time; a second while the first is open is cancelled.
+            None
+        }
+        Shows::Nobody => {
+            let now = ctx.input(|i| i.time);
+            shared.lock().unwrap().notice_until = Some(now + 4.0);
+            None
+        }
+    };
+    shared.lock().unwrap().answers.push((dialog.id, path));
+    ctx.request_repaint();
+}
+
+/// The answer to the panel asked for with this id, once there is one: `Some(None)` when it
+/// was cancelled.
+pub fn answer(ctx: &egui::Context, id: &str) -> Option<Option<PathBuf>> {
+    let shared = panels(ctx);
+    let mut panels = shared.lock().unwrap();
+    let at = panels.answers.iter().position(|(asked, _)| asked == id)?;
+    Some(panels.answers.remove(at).1)
+}
+
+/// `NO_PANELS`, for a few seconds after a panel was asked of a Patina that cannot show one.
+fn notice(ctx: &egui::Context) {
+    let now = ctx.input(|i| i.time);
+    let Some(until) = panels(ctx)
+        .lock()
+        .unwrap()
+        .notice_until
+        .filter(|&u| u > now)
+    else {
+        return;
+    };
+    egui::Area::new(egui::Id::unique("patina.module.notice"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(NO_PANELS));
+        });
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+}
+
 /// Patina to a module.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ToModule {
@@ -141,6 +341,11 @@ pub enum ToModule {
     MenuAction(String),
     Open(Request),
     Quit,
+    /// Revision 1: the path chosen in the panel asked for with `id`, None if cancelled.
+    DialogResult {
+        id: String,
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -168,6 +373,8 @@ pub enum FromModule {
     Repaint {
         after_ms: u64,
     },
+    /// Revision 1: show this file panel and send back a `ToModule::DialogResult`.
+    Dialog(Dialog),
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -203,6 +410,20 @@ pub fn encode<T: Serialize>(message: &T) -> Vec<u8> {
 
 pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, String> {
     postcard::from_bytes(bytes).map_err(|e| format!("unreadable message: {e}"))
+}
+
+/// A hello as sent: the message, then the revision of this side. A side of revision 0 reads
+/// the message and never looks past it.
+pub fn encode_hello<T: Serialize>(hello: &T) -> Vec<u8> {
+    encode(&(hello, REVISION))
+}
+
+/// The revision a hello names after itself; 0 for a side that names none.
+pub fn hello_revision<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> u32 {
+    postcard::take_from_bytes::<T>(bytes)
+        .ok()
+        .and_then(|(_, rest)| postcard::from_bytes::<u32>(rest).ok())
+        .unwrap_or(0)
 }
 
 /// The protocol of a hello from either side, whatever version sent it.
@@ -279,7 +500,11 @@ pub fn serve<M: Module>(
     std::thread::spawn(move || {
         let mut out = std::io::stdout().lock();
         for message in rx {
-            if write_frame(&mut out, &encode(&message)).is_err() {
+            let bytes = match &message {
+                FromModule::Hello { .. } => encode_hello(&message),
+                _ => encode(&message),
+            };
+            if write_frame(&mut out, &bytes).is_err() {
                 break;
             }
         }
@@ -303,6 +528,11 @@ pub fn serve<M: Module>(
         // Patina reads our hello and says which side needs an update.
         return Ok(());
     }
+    panels(&ctx).lock().unwrap().shows = if hello_revision::<ToModule>(&hello).min(REVISION) >= 1 {
+        Shows::Patina(tx.clone())
+    } else {
+        Shows::Nobody
+    };
 
     // The output of a frame carries its own repaint delay; between frames a request from
     // background work is passed on.
@@ -355,6 +585,7 @@ pub fn serve<M: Module>(
                     app.logic(&ctx, active);
                     if active {
                         app.ui(ui);
+                        notice(&ctx);
                     }
                 });
                 in_frame.store(false, Ordering::Relaxed);
@@ -402,6 +633,15 @@ pub fn serve<M: Module>(
             }
             Ok(ToModule::Open(request)) => {
                 pending.push(Pending::Open(request));
+                send(&tx, FromModule::Repaint { after_ms: 0 });
+            }
+            Ok(ToModule::DialogResult { id, path }) => {
+                let shared = panels(&ctx);
+                let mut panels = shared.lock().unwrap();
+                if panels.waiting.as_ref() == Some(&id) {
+                    panels.waiting = None;
+                }
+                panels.answers.push((id, path));
                 send(&tx, FromModule::Repaint { after_ms: 0 });
             }
             Ok(ToModule::Quit) => break,
@@ -517,6 +757,105 @@ mod tests {
         // Anything else is not a hello.
         assert_eq!(hello_protocol(&encode(&ToModule::Quit)), None);
         assert_eq!(hello_protocol(&[]), None);
+    }
+
+    #[test]
+    fn dialogs_survive_the_round_trip() {
+        let dialog = Dialog::save("record", "Save the recording as", "a.redline")
+            .filter("Redline recording", &["redline"])
+            .directory("/tmp");
+        let DialogKind::Save { filters, .. } = &dialog.kind else {
+            panic!("not a save panel")
+        };
+        assert_eq!(filters[0].extensions, ["redline"]);
+        let FromModule::Dialog(back) =
+            decode(&encode(&FromModule::Dialog(dialog.clone()))).unwrap()
+        else {
+            panic!("not a dialog")
+        };
+        assert_eq!(back, dialog);
+        // A folder panel shows no files to filter.
+        let folder = Dialog::folder("add", "Add a folder").filter("x", &["x"]);
+        assert_eq!(folder.kind, DialogKind::Folder);
+
+        let result = ToModule::DialogResult {
+            id: "record".to_string(),
+            path: Some(PathBuf::from("/tmp/a.redline")),
+        };
+        let ToModule::DialogResult { id, path } = decode(&encode(&result)).unwrap() else {
+            panic!("not a result")
+        };
+        assert_eq!(
+            (id.as_str(), path),
+            ("record", Some(PathBuf::from("/tmp/a.redline")))
+        );
+    }
+
+    #[test]
+    fn messages_of_revision_one_come_after_those_of_protocol_one() {
+        // Postcard names a variant by its index: a side of revision 0 must read every message
+        // it knows at the index it knows.
+        assert_eq!(encode(&ToModule::Quit)[0], 4);
+        assert_eq!(encode(&FromModule::Repaint { after_ms: 0 })[0], 2);
+        let result = ToModule::DialogResult {
+            id: String::new(),
+            path: None,
+        };
+        assert_eq!(encode(&result)[0], 5);
+        assert_eq!(encode(&FromModule::Dialog(Dialog::folder("", "")))[0], 3);
+    }
+
+    #[test]
+    fn a_hello_names_its_revision_and_older_sides_still_read_it() {
+        let module = FromModule::Hello {
+            protocol: PROTOCOL,
+            name: "Redline".to_string(),
+            version: "0.2.0".to_string(),
+        };
+        let shell = ToModule::Hello {
+            protocol: PROTOCOL,
+            patina: "0.3.0".to_string(),
+        };
+        let (ours, theirs) = (encode_hello(&module), encode_hello(&shell));
+        assert_eq!(hello_revision::<FromModule>(&ours), REVISION);
+        assert_eq!(hello_revision::<ToModule>(&theirs), REVISION);
+        // What Patina 0.2.0 and Spare 0.2.0 do with a hello: they still read it whole.
+        assert_eq!(hello_protocol(&ours), Some(PROTOCOL));
+        assert!(matches!(
+            decode::<FromModule>(&ours),
+            Ok(FromModule::Hello { name, .. }) if name == "Redline"
+        ));
+        assert!(matches!(
+            decode::<ToModule>(&theirs),
+            Ok(ToModule::Hello { patina, .. }) if patina == "0.3.0"
+        ));
+        // And what they send: a hello without a revision.
+        assert_eq!(hello_revision::<FromModule>(&encode(&module)), 0);
+        assert_eq!(hello_revision::<ToModule>(&encode(&shell)), 0);
+    }
+
+    #[test]
+    fn a_module_asks_patina_for_one_panel_at_a_time() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = channel();
+        panels(&ctx).lock().unwrap().shows = Shows::Patina(tx);
+        ask(&ctx, Dialog::open("open", "Open a recording"));
+        assert!(matches!(rx.try_recv(), Ok(FromModule::Dialog(d)) if d.id == "open"));
+        assert_eq!(answer(&ctx, "open"), None);
+        // Asked again before the first is answered: cancelled at once, Patina is not asked.
+        ask(&ctx, Dialog::folder("add", "Add a folder"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(answer(&ctx, "add"), Some(None));
+        assert_eq!(answer(&ctx, "add"), None);
+    }
+
+    #[test]
+    fn a_module_of_an_old_patina_says_why_no_panel_opens() {
+        let ctx = egui::Context::default();
+        panels(&ctx).lock().unwrap().shows = Shows::Nobody;
+        ask(&ctx, Dialog::save("record", "Save", "a.redline"));
+        assert_eq!(answer(&ctx, "record"), Some(None));
+        assert!(panels(&ctx).lock().unwrap().notice_until.is_some());
     }
 
     #[test]

@@ -61,6 +61,7 @@ fn next_output(child: &mut Child) -> (Vec<u8>, Box<module::Output>) {
             // Background work (the launch scan) asking for frames may come first.
             (_, FromModule::Repaint { .. }) => {}
             (_, FromModule::Hello { .. }) => panic!("a second hello"),
+            (_, FromModule::Dialog(_)) => panic!("asks for no file panel"),
         }
     }
 }

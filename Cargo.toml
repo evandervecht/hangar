@@ -15,6 +15,9 @@ egui = { version = "0.38.0", features = ["serde"] }
 # The system fonts eframe falls back on, for a module's own context (src/module.rs).
 egui_system_font_provider = { version = "0.38.0", default-features = false }
 # The module protocol's wire format: compact, no schema, nothing beyond serde.
+# Save, open and folder panels: src/module.rs, the suite's protocol, shows them itself when the
+# app runs on its own. The version the rest of the suite uses.
+rfd = "0.18.0"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
