@@ -494,6 +494,16 @@ pub fn serve<M: Module>(
     ctx.add_font_provider(std::sync::Arc::new(
         egui_system_font_provider::SystemFontProvider::new(),
     ));
+    // The hello is written before anything else and before serve can return: a module that
+    // leaves at once (Patina speaks another protocol) must still have said who it is.
+    write_frame(
+        &mut std::io::stdout().lock(),
+        &encode_hello(&FromModule::Hello {
+            protocol: PROTOCOL,
+            name: name.to_string(),
+            version: version.to_string(),
+        }),
+    )?;
     let (tx, rx) = channel::<FromModule>();
     // Writing on a thread of its own: a repaint asked for by background work is sent while
     // the main thread waits for the next frame.
@@ -512,14 +522,6 @@ pub fn serve<M: Module>(
     let send = |tx: &Sender<FromModule>, message| {
         let _ = tx.send(message);
     };
-    send(
-        &tx,
-        FromModule::Hello {
-            protocol: PROTOCOL,
-            name: name.to_string(),
-            version: version.to_string(),
-        },
-    );
     let mut input = std::io::stdin().lock();
     let Some(hello) = read_frame(&mut input)? else {
         return Ok(());
