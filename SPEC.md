@@ -114,6 +114,9 @@ Only new/changed log files are re-imported. History is never purged.
   (disk usage) and **Inspect in Redline** (processes) in the detail pane and on right-click of their row (`hangar::Link`).
 - Menus are data (`hangar::Menu`, `App::menus`, `App::menu_action`): drawn in the Mac menu bar on macOS (Hangar,
   View, Window; nothing in the window), as a row in the window on Windows and Linux, and by the host when embedded.
+- Patina module: `hangar --patina-module` runs `App::embedded` in its own process and draws into the Patina window
+  over stdin/stdout (src/module.rs, the suite's protocol, copied verbatim from Patina). A folder jump selects its
+  project, a search fills the filter; Inspect links, menus and background scans work as embedded. Standalone unchanged.
 
 ## Deferred
 Next: v1.0.0, starting with a public beta.

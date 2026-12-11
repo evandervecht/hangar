@@ -20,4 +20,4 @@ Source layout, for orientation:
 | `src/menu.rs` | the menus as data, drawn in the window (Windows, Linux) or the Mac menu bar |
 | `packaging/macos-app.sh` | builds `Hangar.app` |
 
-Hangar is also a library: the [Patina](https://github.com/7ucardie/Patina) suite shows it as a section of its own window, next to RustDU and Redline. There the host owns the window, the theme and the tray, and the host shows the menus (`App::menus`), and a project gains **Inspect in RustDU** and **Inspect in Redline** in the detail panel and on right-click of its row.
+Hangar is also a library: the [Patina](https://github.com/7ucardie/Patina) suite shows it as a section of its own window, next to RustDU and Redline. There the host owns the window, the theme and the tray, and the host shows the menus (`App::menus`), and a project gains **Inspect in RustDU** and **Inspect in Redline** in the detail panel and on right-click of its row. Patina can also run Hangar as a module (`hangar --patina-module`, src/module.rs): the same `App::embedded`, in a process of its own.

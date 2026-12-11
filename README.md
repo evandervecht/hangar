@@ -107,6 +107,16 @@ cd hangar
 
 Hangar is also a Rust library (`src/lib.rs`): the [Patina](https://github.com/7ucardie/Patina) suite shows it as a section of its own window, next to RustDU and Redline.
 
+### As a Patina module
+
+Patina can also run Hangar as a module: a process of its own that draws inside the Patina window. From the first release with this, install it from Patina's Apps window; to try a build, name the app in Patina's settings file (`~/Library/Application Support/Patina/settings`):
+
+```
+module = /path/to/Hangar.app
+```
+
+Patina starts `hangar --patina-module`, which talks to Patina over stdin and stdout (src/module.rs, the suite's protocol) instead of opening a window: no tray icon, no window settings, no single-window lock. It uses the same data folder, database and config.toml as the window, scans in the background while its section is hidden, puts the Hangar menu in Patina's menu bar, and its **Inspect in RustDU** and **Inspect in Redline** open those sections of Patina. A jump to Hangar from another app selects the project the folder belongs to. When the module stops, Patina offers Restart. Hangar on its own works as before.
+
 ## Use
 
 ```

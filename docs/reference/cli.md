@@ -14,6 +14,7 @@ hangar [scan | list [--json | --csv] | --tray | --version | --help]
 | `hangar list --csv` | the same rows as RFC 4180 CSV with a header row | see [export fields](project-fields.md#export-fields) |
 | `hangar --version`, `-V` | prints the version | `hangar <version>` |
 | `hangar --help`, `-h` | prints usage | exit code 0 |
+| `hangar --patina-module` | runs Hangar as a [Patina](https://github.com/7ucardie/Patina) module, started by Patina: no window or tray, it draws inside Patina's window over stdin and stdout | the module protocol (src/module.rs), not text |
 | anything else | prints usage | exit code 2 |
 
 `hangar list` columns: `PROJECT` (full path, `(missing)` if the folder is gone), `STATUS`, `GIT`, `TOOLS`, `SESSIONS`, `ACTIVE`, `7 DAYS`, `LAST (UTC)`, `ORIGIN`.

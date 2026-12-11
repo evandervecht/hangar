@@ -47,6 +47,8 @@ const USAGE: &str = "usage: hangar [scan | list [--json | --csv] | --tray | --ve
 fn main() -> Result<(), Box<dyn Error>> {
     let arg = env::args().nth(1);
     match arg.as_deref() {
+        // Patina starts Hangar this way to draw it inside its own window: no tray, window or lock.
+        Some(hangar::module::ARG) => return Ok(hangar::serve_module()?),
         Some("--version" | "-V") => {
             println!("hangar {}", env!("CARGO_PKG_VERSION"));
             return Ok(());

@@ -25,6 +25,40 @@ pub enum MenuItem {
     Separator,
 }
 
+impl MenuItem {
+    /// An enabled item without a tick or a shortcut.
+    pub fn action(id: &str, label: &str) -> MenuItem {
+        MenuItem::Action {
+            id: id.to_string(),
+            label: label.to_string(),
+            enabled: true,
+            checked: None,
+            shortcut: None,
+        }
+    }
+
+    pub fn enabled(mut self, on: bool) -> MenuItem {
+        if let MenuItem::Action { enabled, .. } = &mut self {
+            *enabled = on;
+        }
+        self
+    }
+
+    pub fn checked(mut self, on: bool) -> MenuItem {
+        if let MenuItem::Action { checked, .. } = &mut self {
+            *checked = Some(on);
+        }
+        self
+    }
+
+    pub fn shortcut(mut self, keys: egui::KeyboardShortcut) -> MenuItem {
+        if let MenuItem::Action { shortcut, .. } = &mut self {
+            *shortcut = Some(keys);
+        }
+        self
+    }
+}
+
 /// ⌘Q. In the macOS menu bar, the item carrying it takes the place of the predefined Quit.
 pub(crate) const QUIT_KEY: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q);

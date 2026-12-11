@@ -1517,6 +1517,51 @@ fn theme_slug(key: &str) -> &str {
     if key.is_empty() { "system" } else { key }
 }
 
+/// `hangar --patina-module`: Hangar drawn inside the Patina window from this process, opened as
+/// `App::embedded` is (no tray, theme, window or single-window lock).
+pub fn serve_module() -> std::io::Result<()> {
+    crate::module::serve("Hangar", env!("CARGO_PKG_VERSION"), App::embedded)
+}
+
+impl crate::module::Module for App {
+    fn logic(&mut self, ctx: &egui::Context, active: bool) {
+        App::logic(self, ctx, active);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        App::ui(self, ui);
+    }
+
+    fn menus(&self) -> Vec<Menu> {
+        App::menus(self)
+    }
+
+    fn menu_action(&mut self, ctx: &egui::Context, id: &str) {
+        App::menu_action(self, ctx, id);
+    }
+
+    fn take_links(&mut self) -> Vec<crate::module::Link> {
+        use crate::module::Link as Wire;
+        App::take_links(self)
+            .into_iter()
+            .map(|link| match link {
+                Link::DiskUsage(folder) => Wire::DiskUsage(folder),
+                Link::Processes(folder) => Wire::Processes(folder),
+            })
+            .collect()
+    }
+
+    fn open(&mut self, request: crate::module::Request) {
+        use crate::module::Request;
+        match request {
+            Request::Folder(folder) => self.open_project(&folder),
+            Request::Search(text) => self.filter = text,
+            // Hangar knows folders, not processes.
+            Request::Pid(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 fn test_app(embedded: bool) -> App {
     let db = Connection::open_in_memory().unwrap();
@@ -1605,6 +1650,37 @@ fn embedded_menus_leave_the_window_to_the_host() {
     assert!(!app.quitting);
     app.menu_action(&ctx, "hangar.clean_up");
     assert!(app.show_clean);
+}
+
+#[test]
+fn module_requests_open_a_project_or_a_search() {
+    use crate::module::{Module, Request};
+    let mut app = test_app(true);
+    app.open(Request::Search("hangar".into()));
+    assert_eq!(app.filter, "hangar");
+    // Hangar has no processes to show: the view stays as it was.
+    app.open(Request::Pid(1));
+    assert_eq!(app.filter, "hangar");
+    // A folder no project owns becomes a search for its name.
+    app.open(Request::Folder(PathBuf::from("/work/unknown-app")));
+    assert_eq!(app.filter, "unknown-app");
+    assert!(app.selected.is_none());
+}
+
+#[test]
+fn module_links_go_to_rustdu_and_redline() {
+    use crate::module::{Link as Wire, Module};
+    let mut app = test_app(true);
+    let folder = PathBuf::from("/work/app");
+    app.links = vec![
+        Link::DiskUsage(folder.clone()),
+        Link::Processes(folder.clone()),
+    ];
+    assert_eq!(
+        Module::take_links(&mut app),
+        [Wire::DiskUsage(folder.clone()), Wire::Processes(folder)]
+    );
+    assert!(Module::take_links(&mut app).is_empty(), "handed out once");
 }
 
 /// The project `folder` belongs to: the one at that path, else its nearest ancestor.

@@ -2,9 +2,11 @@
 //! (<https://github.com/7ucardie/Patina>), which shows Hangar as a section of its own window.
 mod gui;
 pub mod menu;
+/// The Patina suite's module protocol: the same file in Patina and in every module.
+pub mod module;
 pub mod scan;
 
-pub use gui::{App, Link, hours, run};
+pub use gui::{App, Link, hours, run, serve_module};
 pub use menu::{Menu, MenuItem};
 
 use serde::{Deserialize, Serialize};

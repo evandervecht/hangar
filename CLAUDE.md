@@ -39,6 +39,10 @@ keep logic in plain functions so it's tested everywhere (see `terminal_script` i
 - Keep the stability promise (docs/reference/stability.md): new CSV columns go last, database migrations only
   add and run twice safely, config keys keep their defaults.
 - Comment only the why. Update the docs a change touches, and add a line to SPEC.md under the next version.
+- src/module.rs is the Patina suite's module protocol (`hangar --patina-module`), copied byte-identical from
+  [Patina](https://github.com/7ucardie/Patina)'s `src/module.rs` and never edited here: a change is made in Patina and
+  copied into every module. Hangar's side is `serve_module` and the `module::Module` impl in src/gui.rs; module.rs
+  uses `crate::menu::{Menu, MenuItem}` and its builders.
 
 ## Release
 
