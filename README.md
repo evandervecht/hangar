@@ -56,7 +56,7 @@
 <p align="center">
   <!-- Stack -->
   <img alt="Rust" src="https://img.shields.io/badge/Rust-edition%202024-DEA584.svg?logo=rust&logoColor=white&style=for-the-badge">
-  <img alt="egui" src="https://img.shields.io/badge/egui-0.36-FF5722.svg?style=for-the-badge">
+  <img alt="egui" src="https://img.shields.io/badge/egui-0.38-FF5722.svg?style=for-the-badge">
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-bundled-003B57.svg?logo=sqlite&logoColor=white&style=for-the-badge">
   <img alt="Windows" src="https://img.shields.io/badge/Windows-x64-0078D6.svg?style=for-the-badge">
   <img alt="macOS" src="https://img.shields.io/badge/macOS-arm64%20%7C%20x64-000000.svg?logo=apple&logoColor=white&style=for-the-badge">
@@ -104,6 +104,8 @@ cd hangar
 ./install.ps1   # Windows: %LOCALAPPDATA%\Programs\hangar, Start Menu shortcut, adds to PATH
 ./install.sh    # macOS / Linux: ~/.local/bin (added to PATH), plus ~/Applications/Hangar.app on macOS
 ```
+
+Hangar is also a Rust library (`src/lib.rs`): the [Patina](https://github.com/7ucardie/Patina) suite shows it as a section of its own window, next to RustDU and Redline.
 
 ## Use
 
