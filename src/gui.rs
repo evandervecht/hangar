@@ -1078,6 +1078,7 @@ fn edit_list(ui: &mut egui::Ui, list: &mut Vec<String>, dirs: bool) {
 #[cfg(any(windows, target_os = "macos"))]
 mod tray {
     use eframe::egui;
+    use std::sync::Arc;
     use std::sync::mpsc::Sender;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -1094,7 +1095,7 @@ mod tray {
     /// egui; they queue a command and wake the (possibly hidden) window.
     pub fn listen(ctx: &egui::Context, tx: Sender<Cmd>) {
         let ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let cmd = match e.id.as_ref() {
                 "open" => Cmd::Show,
                 "rescan" => Cmd::Rescan,
@@ -1105,7 +1106,7 @@ mod tray {
             };
             let _ = tx.send(cmd);
             ctx.request_repaint();
-        }));
+        })));
     }
 
     pub fn create(ctx: &egui::Context, tx: Sender<Cmd>) -> Option<TrayIcon> {
