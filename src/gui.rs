@@ -108,6 +108,8 @@ pub struct App {
     log_days: u64,
     old_logs: Option<(Vec<PathBuf>, u64)>,
     confirm_name: String,
+    /// Hide or Forget waiting for the user's yes, with the project it was asked for.
+    confirm: Option<(Action, Row)>,
     /// Open the Clean section of the detail panel on the next frame, its name field focused.
     open_clean: bool,
     /// Folder typed under Clean → Move into; kept between projects so several can go to one place.
@@ -251,6 +253,7 @@ impl App {
             log_days: 90,
             old_logs: None,
             confirm_name: String::new(),
+            confirm: None,
             open_clean: false,
             move_to: String::new(),
             settings: None,
@@ -447,8 +450,8 @@ impl App {
         }
         groups.push(more);
         groups.push(vec![
-            action("project.hide", "Hide from Hangar").enabled(row.is_some() && writable),
-            action("project.forget", "Forget").enabled(has(&|r| r.missing) && writable),
+            action("project.hide", "Hide from Hangar…").enabled(row.is_some() && writable),
+            action("project.forget", "Forget…").enabled(has(&|r| r.missing) && writable),
         ]);
         // These open the Clean section, where the project's name has to be typed first.
         let deletable = writable
@@ -523,8 +526,8 @@ impl App {
                     self.apply(Action::Merge(to));
                 }
             }
-            ProjectCmd::Hide => self.apply(Action::Hide),
-            ProjectCmd::Forget if sel.missing => self.apply(Action::Forget),
+            ProjectCmd::Hide => self.confirm = Some((Action::Hide, sel.clone())),
+            ProjectCmd::Forget if sel.missing => self.confirm = Some((Action::Forget, sel.clone())),
             ProjectCmd::Forget => {}
             ProjectCmd::Folder => self.open_clean = true,
         }
@@ -572,6 +575,52 @@ impl App {
         // A rescan adds sessions, Clean trashes their logs.
         if let Some(sel) = &self.selected {
             self.resumable = scan::resumable(&self.db, &sel.path, 5);
+        }
+    }
+
+    /// Asks before Hide and Forget, wherever they were chosen: neither touches the folder, but
+    /// both take the project out of Hangar, Forget with its history.
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some((action, row)) = &self.confirm else {
+            return;
+        };
+        let forget = matches!(action, Action::Forget);
+        let (mut go, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("hangar confirm")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            let verb = if forget { "Forget" } else { "Hide" };
+            ui.heading(if forget {
+                format!("Forget {}?", row.name)
+            } else {
+                format!("Hide {} from Hangar?", row.name)
+            });
+            ui.weak(&row.path);
+            ui.label(if forget {
+                "Removes this project and its session history from Hangar; its folder is already gone. If the folder comes back or a new session runs there, the project reappears on the next scan, without the history it had."
+            } else {
+                "Adds its path to the excludes in config.toml, so Hangar no longer lists or scans it. The folder is not touched; remove the path from the excludes in Settings to bring it back."
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if ui.button(verb).clicked() {
+                    go = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if go {
+            if let Some((action, row)) = self.confirm.take() {
+                // It acts on the project it was asked for, whatever is selected by now.
+                self.select(row);
+                self.apply(action);
+            }
+        } else if cancel {
+            self.confirm = None;
         }
     }
 
@@ -1076,14 +1125,14 @@ impl App {
                     .open(open_clean.then_some(true))
                     .show(ui, |ui| {
                     if ui
-                        .button("Hide from Hangar")
+                        .button("Hide from Hangar…")
                         .on_hover_text("Adds this path to excludes in config.toml")
                         .clicked()
                     {
                         action = Some(Action::Hide);
                     }
                     if ui
-                        .add_enabled(sel.missing, egui::Button::new("Forget"))
+                        .add_enabled(sel.missing, egui::Button::new("Forget…"))
                         .on_hover_text("Removes this project and its history from Hangar")
                         .on_disabled_hover_text(
                             "Only for missing projects; use Hide for existing ones",
@@ -1233,6 +1282,7 @@ impl App {
         if !self.embedded {
             self.window_visibility(&ctx);
         }
+        self.confirm_dialog(&ctx);
         let scanning = self.scanning();
         egui::Panel::top("top").show(ui, |ui| {
             // On a Mac the menus are in the menu bar; embedded, the host shows them.
@@ -1276,8 +1326,15 @@ impl App {
 
         let (action, mut clicked, entry) = self.detail_panel(ui, scanning);
         let mut toggle: Option<String> = None;
-        if let Some(a) = action {
-            self.apply(a);
+        match action {
+            // The detail panel's Hide and Forget ask first, as the menus do.
+            Some(a @ (Action::Hide | Action::Forget)) => {
+                if let Some(sel) = self.selected.clone() {
+                    self.confirm = Some((a, sel));
+                }
+            }
+            Some(a) => self.apply(a),
+            None => {}
         }
         if let Some(id) = entry {
             self.menu_action(&ctx, &id);
@@ -2002,6 +2059,33 @@ fn the_right_click_menu_is_the_project_menu() {
         assert_eq!(app.take_links().len(), if embedded { 2 } else { 0 });
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hide_and_forget_ask_before_they_act() {
+    let ctx = egui::Context::default();
+    let mut app = test_app(false);
+    let gone = Row {
+        path: "/work/gone".into(),
+        name: "gone".into(),
+        missing: true,
+        ..Default::default()
+    };
+    app.selected = Some(gone);
+    let excludes = app.cfg.excludes.clone();
+    app.menu_action(&ctx, "project.hide");
+    assert!(matches!(&app.confirm, Some((Action::Hide, r)) if r.path == "/work/gone"));
+    assert_eq!(
+        app.cfg.excludes, excludes,
+        "nothing is hidden before the yes"
+    );
+    app.confirm = None;
+    app.menu_action(&ctx, "project.forget");
+    assert!(matches!(&app.confirm, Some((Action::Forget, r)) if r.path == "/work/gone"));
+    assert!(
+        app.selected.is_some(),
+        "nothing is forgotten before the yes"
+    );
 }
 
 #[test]

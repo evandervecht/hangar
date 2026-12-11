@@ -7,7 +7,7 @@ Hangar has four cleaners. The first two only change Hangar's own database. The l
 1. Choose **Hangar → Clean up…** in the menu bar.
 2. Under **Missing projects**, click **Forget all missing**. This forgets the missing projects in the list; hidden ones stay in the database.
 
-To forget one: select a project marked *(missing)*, open **Clean** in the detail panel and click **Forget**, or right-click its row and choose **Forget** (also in the **Project** menu).
+To forget one: select a project marked *(missing)*, open **Clean** in the detail panel and click **Forget…**, or right-click its row and choose **Forget…** (also in the **Project** menu), and confirm.
 
 Forgetting removes the project and its session history from Hangar. If the folder comes back, or a new session runs there, the project reappears on the next scan.
 

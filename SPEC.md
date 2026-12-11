@@ -121,6 +121,7 @@ Only new/changed log files are re-imported. History is never purged.
   origin, Copy path, Inspect in RustDU / Redline (embedded), Resume a session, Merge into …, Hide from Hangar, Forget,
   and Move folder to Recycle Bin / Trash…, Delete permanently…, Move folder…, which open **Clean** to type the name.
   Right-click selects the row; a click on any cell's text selects it, standalone and embedded.
+- **Hide from Hangar…** and **Forget…** ask first, wherever they are chosen (Project menu, right-click, detail pane).
 
 ## Deferred
 Next: v1.0.0, starting with a public beta.
