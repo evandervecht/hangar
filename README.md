@@ -56,7 +56,7 @@
 <p align="center">
   <!-- Stack -->
   <img alt="Rust" src="https://img.shields.io/badge/Rust-edition%202024-DEA584.svg?logo=rust&logoColor=white&style=for-the-badge">
-  <img alt="egui" src="https://img.shields.io/badge/egui-0.36-FF5722.svg?style=for-the-badge">
+  <img alt="egui" src="https://img.shields.io/badge/egui-0.38-FF5722.svg?style=for-the-badge">
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-bundled-003B57.svg?logo=sqlite&logoColor=white&style=for-the-badge">
   <img alt="Windows" src="https://img.shields.io/badge/Windows-x64-0078D6.svg?style=for-the-badge">
   <img alt="macOS" src="https://img.shields.io/badge/macOS-arm64%20%7C%20x64-000000.svg?logo=apple&logoColor=white&style=for-the-badge">
@@ -104,6 +104,18 @@ cd hangar
 ./install.ps1   # Windows: %LOCALAPPDATA%\Programs\hangar, Start Menu shortcut, adds to PATH
 ./install.sh    # macOS / Linux: ~/.local/bin (added to PATH), plus ~/Applications/Hangar.app on macOS
 ```
+
+Hangar is also a Rust library (`src/lib.rs`): the [Patina](https://github.com/7ucardie/Patina) suite shows it as a section of its own window, next to RustDU and Redline.
+
+### As a Patina module
+
+Patina can also run Hangar as a module: a process of its own that draws inside the Patina window. From the first release with this, install it from Patina's Apps window; to try a build, name the app in Patina's settings file (`~/Library/Application Support/Patina/settings`):
+
+```
+module = /path/to/Hangar.app
+```
+
+Patina starts `hangar --patina-module`, which talks to Patina over stdin and stdout (src/module.rs, the suite's protocol) instead of opening a window: no tray icon, no window settings, no single-window lock. It uses the same data folder, database and config.toml as the window, scans in the background while its section is hidden, puts the Hangar and Project menus in Patina's menu bar, and its **Inspect in RustDU** and **Inspect in Redline** open those sections of Patina. A jump to Hangar from another app selects the project the folder belongs to. When the module stops, Patina offers Restart. Hangar on its own works as before.
 
 ## Use
 

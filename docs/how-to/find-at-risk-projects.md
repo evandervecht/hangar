@@ -11,7 +11,7 @@ A project is **at risk** when its work exists in one place only: on this disk.
    - `no git`: not under version control at all. Run `git init`, or ignore it if it's scratch work.
 3. Fix what matters, then click **Rescan** to update the list.
 
-To get rid of noise in this view, select the project and use **Clean** → **Hide from Hangar**.
+To get rid of noise in this view, select the project and use **Clean** → **Hide from Hangar…** and confirm.
 
 ## When the Git column shows `?`
 

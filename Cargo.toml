@@ -8,7 +8,17 @@ license = "MIT"
 repository = "https://github.com/evandervecht/hangar"
 
 [dependencies]
-eframe = "0.37.0"
+eframe = "0.38.0"
+# egui's own types (input, meshes, textures, visuals) are what goes over the pipes when Hangar
+# runs as a Patina module (src/module.rs).
+egui = { version = "0.38.0", features = ["serde"] }
+# The system fonts eframe falls back on, for a module's own context (src/module.rs).
+egui_system_font_provider = { version = "0.38.0", default-features = false }
+# The module protocol's wire format: compact, no schema, nothing beyond serde.
+# Save, open and folder panels: src/module.rs, the suite's protocol, shows them itself when the
+# app runs on its own. The version the rest of the suite uses.
+rfd = "0.18.0"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -19,4 +29,4 @@ trash = "5.4.0"
 winresource = "0.1.34"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-tray-icon = "0.26.1"
+tray-icon = { version = "0.28.0", default-features = false }

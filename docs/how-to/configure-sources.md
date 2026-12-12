@@ -1,6 +1,6 @@
 # Choose what Hangar scans
 
-All of these can be done in **Settings** (**Hangar → Settings…** in the menu bar, or ⌘, on macOS and Ctrl+, on Windows), or by editing `config.toml` in the [data folder](../reference/configuration.md#data-folder) and restarting Hangar.
+All of these can be done in **Settings** (**Hangar → Settings…** in the menu bar, which on macOS is the Mac menu bar, or ⌘, on macOS and Ctrl+, on Windows), or by editing `config.toml` in the [data folder](../reference/configuration.md#data-folder) and restarting Hangar.
 
 ## Change the main project folder
 
@@ -22,7 +22,7 @@ Projects that were found through a removed folder stay in the list, because Hang
 
 ## Hide a single project
 
-Select it, open **Clean** in the detail panel and click **Hide from Hangar**. Its path is added to **Hidden paths** in Settings. To bring it back, click **Remove** next to that path in Settings and **Save and rescan**.
+Select it, open **Clean** in the detail panel and click **Hide from Hangar…**, or right-click its row and choose **Hide from Hangar…**, and confirm. Its path is added to **Hidden paths** in Settings. To bring it back, click **Remove** next to that path in Settings and **Save and rescan**.
 
 ## Hide a whole kind of folder
 
