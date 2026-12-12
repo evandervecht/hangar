@@ -22,8 +22,9 @@ pub const PROTOCOL: u32 = 1;
 
 /// The newest additions to `PROTOCOL` this file speaks, named after the hello. Both sides use
 /// the lower of the two revisions: 0 is protocol 1 as Patina 0.2.0 and Spare 0.2.0 speak it,
-/// which never look past the hello; 1 adds file panels (`FromModule::Dialog`).
-pub const REVISION: u32 = 1;
+/// which never look past the hello; 1 adds file panels (`FromModule::Dialog`); 2 adds the links
+/// to Contain (`Link::ContainProcess`, `ContainFile`, `ContainAddress`).
+pub const REVISION: u32 = 2;
 
 /// What a module shows when its Patina is too old to show a file panel for it.
 pub const NO_PANELS: &str = "Update Patina to choose files here";
@@ -47,6 +48,30 @@ pub enum Link {
     Project(PathBuf),
     /// Whether this folder exists anywhere else (Spare).
     Backup(PathBuf),
+    /// Revision 2: show this process in Contain, the one app of the suite that acts. It only fills
+    /// in what to act on; Contain asks before it does anything.
+    ContainProcess(i32),
+    /// Revision 2: show this file in Contain, to quarantine.
+    ContainFile(PathBuf),
+    /// Revision 2: show this address in Contain, to block.
+    ContainAddress(String),
+}
+
+impl Link {
+    /// The revision a Patina needs to read this link.
+    pub fn revision(&self) -> u32 {
+        match self {
+            Link::ContainProcess(_) | Link::ContainFile(_) | Link::ContainAddress(_) => 2,
+            _ => 0,
+        }
+    }
+}
+
+/// The revision this app and the Patina that serves it share, or None when the app is not served
+/// as a module: in a window of its own, or compiled into Patina, which reads every link. An app
+/// offers what needs a revision only where it would arrive: `revision(ctx).is_none_or(|r| r >= 2)`.
+pub fn revision(ctx: &egui::Context) -> Option<u32> {
+    ctx.data(|d| d.get_temp::<u32>(egui::Id::unique("patina.module.revision")))
 }
 
 /// What a jump to a module asks it to show.
@@ -530,7 +555,9 @@ pub fn serve<M: Module>(
         // Patina reads our hello and says which side needs an update.
         return Ok(());
     }
-    panels(&ctx).lock().unwrap().shows = if hello_revision::<ToModule>(&hello).min(REVISION) >= 1 {
+    let shared = hello_revision::<ToModule>(&hello).min(REVISION);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("patina.module.revision"), shared));
+    panels(&ctx).lock().unwrap().shows = if shared >= 1 {
         Shows::Patina(tx.clone())
     } else {
         Shows::Nobody
@@ -625,7 +652,12 @@ pub fn serve<M: Module>(
                         repaint_after_ms: (delay < std::time::Duration::from_secs(3600))
                             .then_some(delay.as_millis() as u64),
                         menus,
-                        links: app.take_links(),
+                        // An older Patina could not read the frame with a newer link in it.
+                        links: app
+                            .take_links()
+                            .into_iter()
+                            .filter(|l| l.revision() <= shared)
+                            .collect(),
                     })),
                 );
             }
@@ -704,7 +736,11 @@ mod tests {
             meshes: vec![(egui::Rect::EVERYTHING, mesh.clone())],
             commands: vec![egui::OutputCommand::CopyText("x".to_string())],
             menus: Some(menus.clone()),
-            links: vec![Link::Process(7), Link::Backup(PathBuf::from("/a"))],
+            links: vec![
+                Link::Process(7),
+                Link::Backup(PathBuf::from("/a")),
+                Link::ContainAddress("192.0.2.1".to_string()),
+            ],
             repaint_after_ms: Some(16),
             textures: Default::default(),
             cursor: egui::CursorIcon::Text,
@@ -715,7 +751,16 @@ mod tests {
         };
         assert_eq!(back.meshes[0].1, mesh);
         assert_eq!(back.menus, Some(menus));
-        assert_eq!(back.links.len(), 2);
+        assert_eq!(back.links[2], Link::ContainAddress("192.0.2.1".to_string()));
+    }
+
+    #[test]
+    fn contain_links_need_revision_2() {
+        assert_eq!(Link::Process(1).revision(), 0);
+        assert_eq!(Link::ContainProcess(1).revision(), 2);
+        assert_eq!(Link::ContainFile(PathBuf::from("/a")).revision(), 2);
+        // Not served: nothing to hold back.
+        assert_eq!(revision(&egui::Context::default()), None);
     }
 
     #[test]
